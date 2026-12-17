@@ -1,0 +1,32 @@
+{
+    "name": "kuramoci",
+    "image": "mcr.microsoft.com/devcontainers/rust:2-1-trixie",
+    "features": {
+        "ghcr.io/devcontainers/features/docker-in-docker:4": {
+            "moby": false,
+            "dockerDefaultAddressPool": "base=172.30.0.0/16,size=24"
+        },
+        "ghcr.io/devcontainers/features/go:1": {
+            "version": "1.27.5",
+            "installGoTools": false
+        }
+    },
+    "mounts": [
+        "source=kuramoci-target-${devcontainerId},target=${containerWorkspaceFolder}/target,type=volume"
+    ],
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "rust-lang.rust-analyzer",
+                "tamasfe.even-better-toml",
+                "vadimcn.vscode-lldb",
+                "nefrob.vscode-just-syntax"
+            ],
+            "settings": {
+                "editor.formatOnSave": true,
+                "rust-analyzer.check.command": "clippy"
+            }
+        }
+    },
+    "onCreateCommand": "bash .devcontainer/post-install.sh"
+}
