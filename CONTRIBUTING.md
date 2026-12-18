@@ -8,8 +8,9 @@ You need Rust through [rustup](https://rustup.rs). It reads
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and
 [typos](https://github.com/crate-ci/typos), plus
 [zizmor](https://github.com/zizmorcore/zizmor) if you change the GitHub
-workflows and [Go](https://go.dev) to run the OCI conformance suite with
-`just conformance`.
+workflows, [Docker](https://docs.docker.com/get-started/get-docker/) to build
+the container image with `just image`, and [Go](https://go.dev) to run the OCI
+conformance suite with `just conformance`.
 
 The devcontainer in `.devcontainer/` comes with all of them. Using it is
 optional.

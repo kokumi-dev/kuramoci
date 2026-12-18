@@ -23,6 +23,10 @@ rust:
 zizmor:
     zizmor --persona pedantic .
 
+# Build the container image for this machine's platform.
+image tag="kuramoci:dev":
+    docker build --tag {{ tag }} .
+
 # Download the OCI specifications Kuramoci implements into target/spec.
 spec:
     rm -rf target/spec
