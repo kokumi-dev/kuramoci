@@ -1,5 +1,9 @@
 # Development commands for Kuramoci. Run `just` to list them.
 
+# The OCI specification releases Kuramoci implements.
+distribution_spec := "v1.1.1"
+image_spec := "v1.1.1"
+
 # List the recipes.
 default:
     @just --list
@@ -18,3 +22,14 @@ rust:
 # Check the GitHub workflows and Dependabot config for security problems, as CI does.
 zizmor:
     zizmor --persona pedantic .
+
+# Download the OCI specifications Kuramoci implements into target/spec.
+spec:
+    rm -rf target/spec
+    mkdir -p target/spec/distribution-spec target/spec/image-spec
+    curl -fsSL https://github.com/opencontainers/distribution-spec/archive/refs/tags/{{ distribution_spec }}.tar.gz | tar -xz --strip-components=1 -C target/spec/distribution-spec
+    curl -fsSL https://github.com/opencontainers/image-spec/archive/refs/tags/{{ image_spec }}.tar.gz | tar -xz --strip-components=1 -C target/spec/image-spec
+
+# Run the OCI conformance suite against a running registry. OCI_* variables override the defaults.
+conformance registry="localhost:5000":
+    scripts/conformance.sh {{ registry }}
