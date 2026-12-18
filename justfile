@@ -14,3 +14,7 @@ rust:
     cargo fmt --check
     CARGO_BUILD_WARNINGS=deny cargo clippy --locked --all-targets
     CARGO_BUILD_WARNINGS=deny cargo test --locked
+
+# Check the GitHub workflows and Dependabot config for security problems, as CI does.
+zizmor:
+    zizmor --persona pedantic .
