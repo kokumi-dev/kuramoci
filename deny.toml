@@ -1,0 +1,43 @@
+# cargo-deny checks every dependency: https://github.com/EmbarkStudios/cargo-deny
+
+[graph]
+# Kuramoci ships Linux binaries only.
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+
+[licenses]
+# Apache-2.0 plus the CNCF allowlist, copied as is. Any other license needs a
+# CNCF exception first:
+# https://github.com/cncf/foundation/blob/main/policies-guidance/allowed-third-party-license-policy.md
+allow = [
+    "Apache-2.0",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-2-Clause-FreeBSD",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "MIT",
+    "MIT-0",
+    "ISC",
+    "OpenSSL",
+    "OpenSSL-standalone",
+    "PSF-2.0",
+    "Python-2.0",
+    "Python-2.0.1",
+    "PostgreSQL",
+    "SSLeay-standalone",
+    "UPL-1.0",
+    "X11",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The list above is policy, not an inventory of the licenses in use.
+unused-allowed-license = "allow"
+
+[bans]
+# A `*` version requirement accepts any future release.
+wildcards = "deny"
+
+[sources]
+# Crates come from crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"

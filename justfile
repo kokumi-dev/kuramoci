@@ -1,0 +1,15 @@
+# Development commands for Kuramoci. Run `just` to list them.
+
+# List the recipes.
+default:
+    @just --list
+
+# Run the checks of the CI rust and cargo-deny jobs. Warnings count as errors here.
+verify: rust
+    cargo deny --locked check
+
+# Check formatting, lints and tests, as the CI rust job does. Warnings count as errors here.
+rust:
+    cargo fmt --check
+    CARGO_BUILD_WARNINGS=deny cargo clippy --locked --all-targets
+    CARGO_BUILD_WARNINGS=deny cargo test --locked
