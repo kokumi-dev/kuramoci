@@ -25,4 +25,7 @@ FROM scratch
 COPY --from=build /kuramoci /kuramoci
 
 USER 65532:65532
+EXPOSE 5000
 ENTRYPOINT ["/kuramoci"]
+# 127.0.0.1 inside the container cannot be reached from outside it.
+CMD ["--listen", "0.0.0.0:5000"]
