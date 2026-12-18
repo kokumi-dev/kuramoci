@@ -1,0 +1,8 @@
+# typos checks spelling: https://github.com/crate-ci/typos
+
+[files]
+ignore-hidden = false
+extend-exclude = [".git/"]
+
+[default.extend-identifiers]
+KuramOCI = "Kuramoci"

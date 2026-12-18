@@ -4,9 +4,10 @@
 default:
     @just --list
 
-# Run the checks of the CI rust and cargo-deny jobs. Warnings count as errors here.
+# Run the checks of the CI rust, cargo-deny and typos jobs. Warnings count as errors here.
 verify: rust
     cargo deny --locked check
+    typos
 
 # Check formatting, lints and tests, as the CI rust job does. Warnings count as errors here.
 rust:
