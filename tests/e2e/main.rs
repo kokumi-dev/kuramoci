@@ -3,5 +3,8 @@
 
 mod api;
 mod cli;
+// Reads the memory and socket queues of `kuramoci` from /proc.
+#[cfg(target_os = "linux")]
+mod memory;
 mod server;
 mod support;
