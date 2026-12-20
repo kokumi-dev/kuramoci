@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -6,6 +7,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
 use sha2::{Digest as _, Sha256, Sha512};
 use tempfile::TempDir;
 use ureq::http::{Request, Response};
@@ -14,6 +16,9 @@ use ureq::http::{Request, Response};
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const OK: &str = "HTTP/1.1 200 OK";
+
+/// "Pushing Manifests" asks to accept manifests of 4 megabytes.
+pub const LARGEST_MANIFEST: usize = 4 * 1024 * 1024;
 
 /// On a port of its own choosing, so that tests can run in parallel.
 pub fn command() -> Command {
@@ -201,6 +206,30 @@ pub fn start_upload(kuramoci: &Kuramoci, repository: &str) -> String {
     header(&post, "location").to_owned()
 }
 
+/// Pushes `content` as a blob with POST then PUT and returns its digest.
+pub fn push_blob(kuramoci: &Kuramoci, repository: &str, content: &[u8]) -> String {
+    let digest = sha256(content);
+    let session = start_upload(kuramoci, repository);
+    let put = send_body(
+        kuramoci,
+        "PUT",
+        &format!("{session}?digest={digest}"),
+        content,
+    );
+    assert_eq!(put.status(), 201, "{}", String::from_utf8_lossy(put.body()));
+    digest
+}
+
+pub fn send_body(kuramoci: &Kuramoci, method: &str, path: &str, body: &[u8]) -> Response<Vec<u8>> {
+    let request = Request::builder()
+        .method(method)
+        .uri(kuramoci.url(path))
+        .header("content-type", "application/octet-stream")
+        .body(body)
+        .expect("build the request");
+    read(agent().run(request).expect(path))
+}
+
 pub fn send(
     kuramoci: &Kuramoci,
     method: &str,
@@ -229,6 +258,18 @@ pub fn header<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
         .map_or("", |value| value.to_str().expect("a visible ASCII value"))
 }
 
+pub fn database(data_dir: &Path) -> Connection {
+    Connection::open(data_dir.join("kuramoci.db")).expect("open the database")
+}
+
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Bytes that do not repeat every few bytes.
 pub fn content(len: usize) -> Vec<u8> {
     let mut byte: u8 = 1;
@@ -253,4 +294,22 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
         hex
     })
+}
+
+/// Sends a request with a body of 7 bytes, but only its first 3.
+pub fn send_part(kuramoci: &Kuramoci, method: &str, path: &str) -> TcpStream {
+    let mut stream = kuramoci.connect();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: kuramoci\r\nContent-Length: 7\r\n\r\ncon"
+    )
+    .expect("send part of a request");
+    stream
+}
+
+/// The number of files in `uploads/`.
+pub fn uploads(data_dir: &Path) -> usize {
+    fs::read_dir(data_dir.join("uploads"))
+        .expect("read uploads")
+        .count()
 }

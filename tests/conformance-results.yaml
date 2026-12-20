@@ -12,30 +12,32 @@ apis:
   Blob push: Pass
   Blob streaming: Pass
   Blob upload cancel: Disabled
-  Manifest delete: Pass
-  Manifest delete atomic: Pass
-  Manifest get by digest: FAIL
-  Manifest get by tag: FAIL
-  Manifest head by digest: FAIL
-  Manifest head by tag: FAIL
+  Manifest delete: Skip
+  Manifest delete atomic: Skip
+  Manifest get by digest: Pass
+  Manifest get by tag: Pass
+  Manifest head by digest: Pass
+  Manifest head by tag: Pass
   Manifest put by digest: FAIL
   Manifest put by tag: FAIL
   Manifest put with subject: FAIL
   Manifest put with tag params: Disabled
   Ping: Pass
   Referrers: FAIL
+  Tag delete: Skip
+  Tag delete atomic: Skip
   Tag listing: FAIL
 data:
   Artifact: FAIL
   Artifact Index: FAIL
   Artifact without Layers: FAIL
   Artifacts with Subject: FAIL
-  Bad Digest Image: FAIL
+  Bad Digest Image: Pass
   Blobs sha256: Pass
   Blobs sha512: Pass
   Custom Fields: FAIL
   Data Field: FAIL
-  Digest Algorithm sha512: FAIL
+  Digest Algorithm sha512: Pass
   Empty Index: FAIL
   Image: FAIL
   Image Uncompressed: FAIL

@@ -3,6 +3,8 @@
 
 use std::fmt::{self, Write};
 
+use sha2::{Digest as _, Sha256};
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name(String);
 
@@ -37,6 +39,10 @@ impl Tag {
             && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         valid.then(|| Self(text.to_owned()))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -61,6 +67,12 @@ impl Digest {
             }
         };
         valid.then(|| Self(text.to_owned()))
+    }
+
+    /// The SHA-256 digest of `content`. "Registered algorithms" asks
+    /// implementations to use SHA-256.
+    pub fn sha256(content: &[u8]) -> Self {
+        Self(format!("sha256:{}", to_hex(&Sha256::digest(content))))
     }
 
     pub fn as_str(&self) -> &str {

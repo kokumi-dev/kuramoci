@@ -2,17 +2,12 @@
 //! exists in the registry".
 
 use std::fs;
-use std::io::Write as _;
-use std::net::TcpStream;
 use std::path::Path;
 use std::thread;
 
-use rusqlite::Connection;
-use ureq::http::{Request, Response};
-
 use crate::support::{
-    Kuramoci, NAME, agent, content, error, header, read, read_status_line, read_until_closed, send,
-    sha256, sha512, start_upload,
+    Kuramoci, NAME, content, database, error, header, push_blob, read_status_line,
+    read_until_closed, send, send_body, send_part, sha256, sha512, start_upload, uploads,
 };
 
 const EMPTY: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -103,7 +98,7 @@ fn pushes_the_empty_blob() {
 #[test]
 fn finds_a_blob_only_in_the_repository_it_was_pushed_to() {
     let kuramoci = Kuramoci::start(&[]);
-    let digest = push(&kuramoci, "a", b"content");
+    let digest = push_blob(&kuramoci, "a", b"content");
     let blob_unknown = error("BLOB_UNKNOWN", "blob unknown to registry");
     for path in [
         format!("/v2/b/blobs/{digest}"),
@@ -120,7 +115,7 @@ fn finds_a_blob_only_in_the_repository_it_was_pushed_to() {
 fn answers_range_requests() {
     let kuramoci = Kuramoci::start(&[]);
     let content = content(2048);
-    let digest = push(&kuramoci, "a", &content);
+    let digest = push_blob(&kuramoci, "a", &content);
     let path = format!("/v2/a/blobs/{digest}");
     for (range, first, last) in [
         ("bytes=500-1499", 500, 1499),
@@ -256,7 +251,7 @@ fn keeps_pushed_blobs_and_sessions_across_a_restart() {
     let data_dir = tempfile::tempdir().expect("create a data directory");
     let kuramoci = Kuramoci::start_in(data_dir.path(), &[]);
     let content = content(1000);
-    let digest = push(&kuramoci, "a", &content);
+    let digest = push_blob(&kuramoci, "a", &content);
     let session = start_upload(&kuramoci, "a");
     // Killed, without the chance to clean up that SIGTERM gives.
     drop(kuramoci);
@@ -351,8 +346,8 @@ fn the_first_push_creates_the_repository() {
         Vec::<(String, String)>::new()
     );
 
-    push(&kuramoci, "a", b"content");
-    push(&kuramoci, "a", b"other");
+    push_blob(&kuramoci, "a", b"content");
+    push_blob(&kuramoci, "a", b"other");
     let pushed = [("a".to_owned(), "pushed".to_owned())];
     assert_eq!(repositories(data_dir.path()), pushed);
 }
@@ -363,8 +358,8 @@ fn the_first_push_creates_the_repository() {
 fn a_new_push_repairs_a_damaged_blob() {
     let data_dir = tempfile::tempdir().expect("create a data directory");
     let kuramoci = Kuramoci::start_in(data_dir.path(), &[]);
-    let digest = push(&kuramoci, "a", b"content");
-    push(&kuramoci, "b", b"content");
+    let digest = push_blob(&kuramoci, "a", b"content");
+    push_blob(&kuramoci, "b", b"content");
     // As an integrity check would find and mark it.
     let encoded = digest.strip_prefix("sha256:").expect("a sha256 digest");
     fs::write(
@@ -383,7 +378,7 @@ fn a_new_push_repairs_a_damaged_blob() {
         }
     }
 
-    push(&kuramoci, "a", b"content");
+    push_blob(&kuramoci, "a", b"content");
 
     for repository in ["a", "b"] {
         let get = send(
@@ -407,7 +402,7 @@ fn pushes_one_blob_to_several_repositories_at_once() {
     thread::scope(|scope| {
         for repository in 0..8 {
             let (kuramoci, content) = (&kuramoci, &content);
-            scope.spawn(move || push(kuramoci, &format!("r{repository}"), content));
+            scope.spawn(move || push_blob(kuramoci, &format!("r{repository}"), content));
         }
     });
     for repository in 0..8 {
@@ -421,51 +416,6 @@ fn pushes_one_blob_to_several_repositories_at_once() {
     }
     let blobs = fs::read_dir(data_dir.path().join("blobs/sha256")).expect("read blobs");
     assert_eq!(blobs.count(), 1);
-}
-
-/// Pushes `content` with POST then PUT and returns its digest.
-fn push(kuramoci: &Kuramoci, repository: &str, content: &[u8]) -> String {
-    let digest = sha256(content);
-    let session = start_upload(kuramoci, repository);
-    let put = send_body(
-        kuramoci,
-        "PUT",
-        &format!("{session}?digest={digest}"),
-        content,
-    );
-    assert_eq!(put.status(), 201, "{}", String::from_utf8_lossy(put.body()));
-    digest
-}
-
-fn send_body(kuramoci: &Kuramoci, method: &str, path: &str, body: &[u8]) -> Response<Vec<u8>> {
-    let request = Request::builder()
-        .method(method)
-        .uri(kuramoci.url(path))
-        .header("content-type", "application/octet-stream")
-        .body(body)
-        .expect("build the request");
-    read(agent().run(request).expect(path))
-}
-
-/// Sends a request with a body of 7 bytes, but only its first 3.
-fn send_part(kuramoci: &Kuramoci, method: &str, path: &str) -> TcpStream {
-    let mut stream = kuramoci.connect();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: kuramoci\r\nContent-Length: 7\r\n\r\ncon"
-    )
-    .expect("send part of a request");
-    stream
-}
-
-fn uploads(data_dir: &Path) -> usize {
-    fs::read_dir(data_dir.join("uploads"))
-        .expect("read uploads")
-        .count()
-}
-
-fn database(data_dir: &Path) -> Connection {
-    Connection::open(data_dir.join("kuramoci.db")).expect("open the database")
 }
 
 /// The name and kind of each repository.

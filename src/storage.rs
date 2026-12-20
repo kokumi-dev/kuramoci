@@ -4,6 +4,7 @@
 mod blobs;
 mod database;
 mod locks;
+mod manifests;
 mod recovery;
 mod uploads;
 
@@ -17,10 +18,12 @@ use std::path::{self, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
+use tokio::sync::Semaphore;
 
 pub use blobs::BlobWriter;
 use database::Database;
 use locks::Locks;
+pub use manifests::{ManifestWriter, StoredManifest};
 pub use uploads::Chunk;
 use uploads::LastUse;
 
@@ -75,6 +78,7 @@ impl DataDir {
                 publishing: Locks::default(),
                 uploads: Locks::default(),
                 last_use,
+                manifests_in_memory: Semaphore::new(manifests::IN_MEMORY),
             })),
         })
     }
@@ -101,6 +105,8 @@ struct Shared {
     publishing: Locks<Digest>,
     uploads: Locks<UploadId>,
     last_use: LastUse,
+    /// Manifest pushes whose content is in memory.
+    manifests_in_memory: Semaphore,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -296,6 +302,13 @@ pub enum PushError {
     /// A chunk that does not start at the session's committed offset.
     OutOfOrder,
     DigestMismatch,
+    ManifestInvalid,
+    /// Larger than the 4 MiB that "Pushing Manifests" asks registries to
+    /// accept.
+    ManifestTooLarge,
+    /// The repository does not hold everything the manifest references (ADR 1,
+    /// point 4).
+    ManifestBlobUnknown,
     Storage(Error),
 }
 

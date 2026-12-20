@@ -14,6 +14,10 @@ pub enum Error {
     DigestUnsupported,
     NameUnknown,
     BlobUnknown,
+    ManifestUnknown,
+    ManifestInvalid,
+    ManifestBlobUnknown,
+    ManifestTooLarge,
     UploadUnknown,
     UploadInvalid,
     SizeInvalid,
@@ -54,6 +58,29 @@ impl Error {
                 StatusCode::NOT_FOUND,
                 "BLOB_UNKNOWN",
                 "blob unknown to registry",
+            ),
+            Self::ManifestUnknown => (
+                StatusCode::NOT_FOUND,
+                "MANIFEST_UNKNOWN",
+                "manifest unknown to registry",
+            ),
+            // The spec names no status for these two. The Docker Registry
+            // HTTP API V2, which it was based on, answers 400.
+            Self::ManifestInvalid => (
+                StatusCode::BAD_REQUEST,
+                "MANIFEST_INVALID",
+                "manifest invalid",
+            ),
+            Self::ManifestBlobUnknown => (
+                StatusCode::BAD_REQUEST,
+                "MANIFEST_BLOB_UNKNOWN",
+                "manifest references a manifest or blob unknown to registry",
+            ),
+            // "Pushing Manifests" asks for 413 but names no code.
+            Self::ManifestTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "MANIFEST_INVALID",
+                "manifest too large",
             ),
             // No upload can have an id that is not valid.
             Self::UploadUnknown => (

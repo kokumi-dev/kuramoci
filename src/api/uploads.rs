@@ -1,15 +1,14 @@
 use std::time::Duration;
 
-use http_body_util::BodyExt;
-use hyper::body::{Body as _, Bytes, Incoming};
+use hyper::body::{Body as _, Incoming};
 use hyper::header::{CONTENT_RANGE, HeaderMap, HeaderValue, LOCATION, RANGE};
 use hyper::{Request, Response, StatusCode};
 
 use super::blobs::DOCKER_CONTENT_DIGEST;
 use super::range::position;
-use super::{Api, Body, Error, empty, header_value, internal, query};
+use super::{Api, Body, Error, empty, header_value, internal, next_data, push_error, query};
 use crate::reference::{Digest, Name, UploadId};
-use crate::storage::{BlobWriter, Chunk, PushError};
+use crate::storage::{BlobWriter, Chunk};
 
 /// "Pushing a blob monolithically", "Pushing a blob in chunks" and
 /// "Mounting a blob from another repository". Without a digest, and so with
@@ -108,7 +107,7 @@ async fn receive_chunk(
     timeout: Duration,
 ) -> Result<u64, Error> {
     let received: Result<(), Error> = async {
-        while let Some(data) = next_data(&mut body, timeout).await? {
+        while let Some(data) = next_data(&mut body, timeout, Error::UploadInvalid).await? {
             chunk.write(data).await.map_err(internal)?;
         }
         Ok(())
@@ -132,29 +131,10 @@ async fn receive(
     mut body: Incoming,
     timeout: Duration,
 ) -> Result<(), Error> {
-    while let Some(data) = next_data(&mut body, timeout).await? {
+    while let Some(data) = next_data(&mut body, timeout, Error::UploadInvalid).await? {
         writer.write(data).await.map_err(internal)?;
     }
     Ok(())
-}
-
-/// `None` at the end of the body. hyper's header timeout ends once the
-/// headers are in, so a body that stops arriving needs a timeout of its own.
-async fn next_data(body: &mut Incoming, timeout: Duration) -> Result<Option<Bytes>, Error> {
-    loop {
-        let frame = tokio::time::timeout(timeout, body.frame())
-            .await
-            .map_err(|_| Error::RequestTimeout)?;
-        match frame {
-            None => return Ok(None),
-            Some(Err(_)) => return Err(Error::UploadInvalid),
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    return Ok(Some(data));
-                }
-            }
-        }
-    }
 }
 
 /// The `Content-Range` of a chunk, inclusive on both ends ("Pushing a blob in
@@ -233,16 +213,6 @@ fn created(name: &Name, digest: &Digest) -> Result<Response<Body>, Error> {
     headers.insert(LOCATION, header_value(location)?);
     headers.insert(DOCKER_CONTENT_DIGEST, header_value(digest)?);
     Ok(response)
-}
-
-fn push_error(err: PushError) -> Error {
-    match err {
-        PushError::DigestUnsupported => Error::DigestUnsupported,
-        PushError::UploadUnknown => Error::UploadUnknown,
-        PushError::OutOfOrder => Error::OutOfOrder,
-        PushError::DigestMismatch => Error::DigestMismatch,
-        PushError::Storage(err) => internal(err),
-    }
 }
 
 #[cfg(test)]
