@@ -1,0 +1,52 @@
+apis:
+  Blob anonymous mount: FAIL
+  Blob chunked: FAIL
+  Blob delete: Pass
+  Blob delete atomic: Pass
+  Blob get: FAIL
+  Blob get range: FAIL
+  Blob head: FAIL
+  Blob mount: FAIL
+  Blob post only: FAIL
+  Blob post put: FAIL
+  Blob push: Disabled
+  Blob streaming: FAIL
+  Blob upload cancel: Disabled
+  Manifest delete: Pass
+  Manifest delete atomic: Pass
+  Manifest get by digest: FAIL
+  Manifest get by tag: FAIL
+  Manifest head by digest: FAIL
+  Manifest head by tag: FAIL
+  Manifest put by digest: FAIL
+  Manifest put by tag: FAIL
+  Manifest put with subject: FAIL
+  Manifest put with tag params: Disabled
+  Ping: Pass
+  Referrers: FAIL
+  Tag listing: FAIL
+data:
+  Artifact: FAIL
+  Artifact Index: FAIL
+  Artifact without Layers: FAIL
+  Artifacts with Subject: FAIL
+  Bad Digest Image: FAIL
+  Blobs sha256: FAIL
+  Blobs sha512: FAIL
+  Custom Fields: FAIL
+  Data Field: FAIL
+  Digest Algorithm sha512: FAIL
+  Empty Index: FAIL
+  Image: FAIL
+  Image Uncompressed: FAIL
+  Image with Large Manifest: FAIL
+  Index: FAIL
+  Index with Subject: FAIL
+  Invalid Manifest Digest: FAIL
+  Missing Subject: FAIL
+  Nested Index: FAIL
+  No Layers: FAIL
+  Non-distributable Layers: FAIL
+  Sparse Manifests: Disabled
+  Tag Param: Disabled
+  Tag Param sha512: Disabled
