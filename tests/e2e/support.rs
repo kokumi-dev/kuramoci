@@ -1,27 +1,49 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
 
 /// How long a test waits for a response or an exit before it fails.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const OK: &str = "HTTP/1.1 200 OK";
 
-/// A `kuramoci` process on 127.0.0.1 and a port of its own choosing, so that
-/// tests can run in parallel. It is killed on drop.
+/// On a port of its own choosing, so that tests can run in parallel.
+pub fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kuramoci"));
+    command.args(["--listen", "127.0.0.1:0"]);
+    command
+}
+
+/// Killed on drop.
 pub struct Kuramoci {
     child: Child,
     addr: SocketAddr,
+    data_dir: Option<TempDir>,
 }
 
 impl Kuramoci {
-    /// Starts `kuramoci` with `args` and waits until it listens.
+    /// In a new data directory.
     pub fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kuramoci"))
-            .args(["--listen", "127.0.0.1:0"])
-            .args(args)
+        let data_dir = tempfile::tempdir().expect("create a data directory");
+        let mut kuramoci = Self::start_in(data_dir.path(), args);
+        kuramoci.data_dir = Some(data_dir);
+        kuramoci
+    }
+
+    pub fn start_in(data_dir: &Path, args: &[&str]) -> Self {
+        let mut command = command();
+        command.arg("--data-dir").arg(data_dir).args(args);
+        Self::spawn(command)
+    }
+
+    /// Waits until it listens.
+    pub fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .stdout(Stdio::piped())
             .spawn()
             .expect("start kuramoci");
@@ -35,7 +57,11 @@ impl Kuramoci {
             .strip_prefix("listening on ")
             .and_then(|addr| addr.parse().ok())
             .unwrap_or_else(|| panic!("unexpected first line {line:?}"));
-        Self { child, addr }
+        Self {
+            child,
+            addr,
+            data_dir: None,
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -102,6 +128,8 @@ impl Drop for Kuramoci {
         // Fails only if the process has exited already.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Only once the process has exited.
+        drop(self.data_dir.take());
     }
 }
 

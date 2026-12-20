@@ -1,0 +1,216 @@
+//! The data directory, laid out as ADR 1 (`docs/adr/0001-storage.md`)
+//! describes.
+
+mod database;
+mod recovery;
+
+use std::error;
+use std::fmt;
+use std::fs::{self, DirBuilder, File, TryLockError};
+use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{self, Path, PathBuf};
+
+use rusqlite::Connection;
+
+const DATABASE: &str = "kuramoci.db";
+const LOCK: &str = "lock";
+const ID: &str = "id";
+const ID_TEMPORARY: &str = "id.tmp";
+const BLOBS: &str = "blobs";
+const UPLOADS: &str = "uploads";
+
+/// No other process can open the data directory until this value is dropped
+/// or the process exits.
+#[derive(Debug)]
+pub struct DataDir {
+    _lock: File,
+    foreign_database: Option<PathBuf>,
+}
+
+impl DataDir {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        // The bundled SQLite reads a path that starts with `file:` as a URI.
+        let path = &path::absolute(path).map_err(Error::io("resolve", path))?;
+        create_dir(path)?;
+        let lock = lock(path)?;
+        // Asked before anything but the lock is created.
+        let new = is_new(path)?;
+        let database_path = path.join(DATABASE);
+        let database = database::open(&database_path)?;
+        // The database must not be lost if the ID survives a power failure.
+        sync_dir(path)?;
+        if new {
+            write_id(path, &database)?;
+        }
+        create_dir(&path.join(BLOBS))?;
+        create_dir(&path.join(UPLOADS))?;
+        let foreign_database = if ids_match(path, &database)? {
+            recovery::recover(path, &database)?;
+            None
+        } else {
+            Some(database_path)
+        };
+        Ok(Self {
+            _lock: lock,
+            foreign_database,
+        })
+    }
+
+    /// A new database is foreign too: only the first start writes the ID.
+    pub fn foreign_database(&self) -> Option<&Path> {
+        self.foreign_database.as_deref()
+    }
+}
+
+fn lock(path: &Path) -> Result<File, Error> {
+    let path = path.join(LOCK);
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(Error::io("open", &path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Locked(path)),
+        Err(TryLockError::Error(err)) => Err(Error::io("lock", &path)(err)),
+    }
+}
+
+/// Whether the directory holds nothing but what an interrupted first start can
+/// leave behind.
+fn is_new(path: &Path) -> Result<bool, Error> {
+    for entry in fs::read_dir(path).map_err(Error::io("read", path))? {
+        let name = entry.map_err(Error::io("read", path))?.file_name();
+        let expected = name.to_str().is_some_and(|name| {
+            // The root of an ext4 volume holds `lost+found`.
+            matches!(name, LOCK | ID_TEMPORARY | "lost+found") || name.starts_with(DATABASE)
+        });
+        if !expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn write_id(dir: &Path, database: &Connection) -> Result<(), Error> {
+    let id = database::new_id(database).map_err(Error::database(&dir.join(DATABASE)))?;
+    let temporary = dir.join(ID_TEMPORARY);
+    File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(id.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(Error::io("write", &temporary))?;
+    let path = dir.join(ID);
+    // So that the file is never there in part.
+    fs::rename(&temporary, &path).map_err(Error::io("write", &path))?;
+    sync_dir(dir)
+}
+
+fn ids_match(dir: &Path, database: &Connection) -> Result<bool, Error> {
+    let path = dir.join(ID);
+    let in_directory = match fs::read(&path) {
+        Ok(id) => id,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(Error::io("read", &path)(err)),
+    };
+    let in_database = database::id(database).map_err(Error::database(&dir.join(DATABASE)))?;
+    Ok(in_database.is_some_and(|id| id.as_bytes() == in_directory))
+}
+
+/// Syncs the parent of each new directory, so that it survives a power failure.
+fn create_dir(path: &Path) -> Result<(), Error> {
+    // An absolute path without a parent is the root, which exists.
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if path.is_dir() {
+        return Ok(());
+    }
+    create_dir(parent)?;
+    // Pushed images can be private.
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(Error::io("create", path))?;
+    sync_dir(parent)
+}
+
+fn sync_dir(path: &Path) -> Result<(), Error> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(Error::io("sync", path))
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+    Database {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    Locked(PathBuf),
+    NewerSchema {
+        path: PathBuf,
+        version: i64,
+    },
+    NoWal {
+        path: PathBuf,
+        journal_mode: String,
+    },
+}
+
+impl Error {
+    fn io(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Self {
+        move |source| Self::Io {
+            action,
+            path: path.to_owned(),
+            source,
+        }
+    }
+
+    fn database(path: &Path) -> impl FnOnce(rusqlite::Error) -> Self {
+        move |source| Self::Database {
+            path: path.to_owned(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io {
+                action,
+                path,
+                source,
+            } => write!(f, "cannot {action} {}: {source}", path.display()),
+            Self::Database { path, source } => {
+                write!(f, "cannot use the database {}: {source}", path.display())
+            }
+            Self::Locked(path) => write!(
+                f,
+                "{} is locked, another kuramoci uses this data directory",
+                path.display()
+            ),
+            Self::NewerSchema { path, version } => write!(
+                f,
+                "{} has schema version {version}, written by a newer kuramoci",
+                path.display()
+            ),
+            Self::NoWal { path, journal_mode } => write!(
+                f,
+                "{} cannot use WAL mode, SQLite left it in {journal_mode} mode",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl error::Error for Error {}

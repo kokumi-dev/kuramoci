@@ -2,6 +2,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ pub const USAGE: &str = "\
 Usage: kuramoci [OPTIONS]
 
 Options:
+      --data-dir <PATH>           Directory for content [default: /var/lib/kuramoci]
       --listen <IP:PORT>          Address to listen on [default: 127.0.0.1:5000]
       --header-timeout <SECONDS>  Time a client has to send request headers [default: 30]
       --max-connections <NUMBER>  Connections served at once, others wait [default: 256]
@@ -28,6 +30,7 @@ pub enum Command {
 /// The settings of a running registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    pub data_dir: PathBuf,
     pub listen: SocketAddr,
     /// Also limits how long a connection may stay idle between requests.
     pub header_timeout: Duration,
@@ -37,6 +40,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            data_dir: PathBuf::from("/var/lib/kuramoci"),
             // Local only, until TLS and authentication exist.
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000),
             // hyper's default.
@@ -54,6 +58,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
+            // A path need not be UTF-8.
+            Some("--data-dir") => {
+                let path = args.next().ok_or(UsageError::MissingValue("--data-dir"))?;
+                if path.is_empty() {
+                    return Err(UsageError::InvalidValue {
+                        option: "--data-dir",
+                        value: String::new(),
+                        expected: "a path",
+                    });
+                }
+                config.data_dir = path.into();
+            }
             Some("--listen") => {
                 config.listen = value(&mut args, "--listen", "an IP address and port", Some)?;
             }
@@ -154,6 +170,8 @@ mod tests {
     #[test]
     fn parses_options() {
         let args = [
+            "--data-dir",
+            "data",
             "--listen",
             "[::1]:0",
             "--header-timeout",
@@ -162,6 +180,7 @@ mod tests {
             "1",
         ];
         let expected = Config {
+            data_dir: PathBuf::from("data"),
             listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
             header_timeout: Duration::from_secs(3600),
             max_connections: 1,
@@ -172,6 +191,7 @@ mod tests {
     #[test]
     fn rejects_invalid_values() {
         for args in [
+            ["--data-dir", ""],
             ["--listen", "localhost:5000"],
             ["--header-timeout", "0"],
             ["--header-timeout", "3601"],
