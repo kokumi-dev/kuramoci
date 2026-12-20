@@ -8,6 +8,9 @@ WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install --no-self-update
 ARG TARGETPLATFORM
+# To compile the SQLite that rusqlite bundles. Before the first xx-cargo, which
+# sets up clang for the target once.
+RUN xx-apk add --no-cache musl-dev gcc
 RUN rustup target add "$(xx-cargo --print-target-triple)"
 
 # rustc links aarch64-unknown-linux-musl with -static -no-pie, and clang warns
@@ -20,9 +23,13 @@ RUN xx-cargo build --locked --release && \
     bin="target/$(xx-cargo --print-target-triple)/release/kuramoci" && \
     xx-verify --static "$bin" && \
     cp "$bin" /kuramoci
+RUN mkdir /data
 
 FROM scratch
 COPY --from=build /kuramoci /kuramoci
+# Empty, so that the first start gives it an ID (ADR 1, point 3). Not a VOLUME,
+# which images built on this one could not remove.
+COPY --from=build --chown=65532:65532 --chmod=700 /data /var/lib/kuramoci
 
 USER 65532:65532
 EXPOSE 5000

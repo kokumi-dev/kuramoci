@@ -14,7 +14,12 @@ fn help_lists_the_options() {
     let output = kuramoci(&["--help"]);
     assert!(output.status.success(), "{}", output.status);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for option in ["--listen", "--header-timeout", "--max-connections"] {
+    for option in [
+        "--data-dir",
+        "--listen",
+        "--header-timeout",
+        "--max-connections",
+    ] {
         assert!(stdout.contains(option), "{option} missing in {stdout}");
     }
 }
@@ -29,7 +34,10 @@ fn usage_errors_exit_with_status_2() {
 #[test]
 fn an_address_in_use_exits_with_status_1() {
     let running = Kuramoci::start(&[]);
-    let output = kuramoci(&["--listen", &running.addr().to_string()]);
+    let data_dir = tempfile::tempdir().expect("create a data directory");
+    let data_dir = data_dir.path().to_str().expect("UTF-8 path");
+    let addr = running.addr().to_string();
+    let output = kuramoci(&["--data-dir", data_dir, "--listen", &addr]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot listen on"));
 }

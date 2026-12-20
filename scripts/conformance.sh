@@ -13,9 +13,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 GOBIN="$PWD/target/conformance" go install \
     "github.com/opencontainers/distribution-spec/conformance@$commit"
 cargo build --locked
-rm -rf target/conformance/results
+rm -rf target/conformance/results target/conformance/data
 
-target/debug/kuramoci --listen "$address" &
+target/debug/kuramoci --listen "$address" --data-dir target/conformance/data &
 pid=$!
 trap 'kill "$pid"' EXIT
 # Wait until kuramoci accepts connections.

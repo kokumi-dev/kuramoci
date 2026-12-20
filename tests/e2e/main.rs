@@ -7,4 +7,5 @@ mod cli;
 #[cfg(target_os = "linux")]
 mod memory;
 mod server;
+mod storage;
 mod support;
