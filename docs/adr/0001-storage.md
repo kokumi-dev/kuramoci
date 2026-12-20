@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-12-19
+- Amended by: [ADR 3](0003-sparse-indexes.md), for the manifests an image
+  index lists
 
 ## Context
 
