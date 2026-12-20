@@ -1,25 +1,20 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
 
-use http_body_util::BodyExt;
-use hyper::body::{Bytes, Frame, Incoming, SizeHint};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue,
 };
 use hyper::{Method, Request, Response, StatusCode};
-use tokio::task::JoinHandle;
 
+use super::body::SizedBody;
 use super::range::Range;
 use super::{Api, Body, Error, empty, full, header_value, internal};
 use crate::reference::{Digest, Name};
 
 pub const DOCKER_CONTENT_DIGEST: HeaderName = HeaderName::from_static("docker-content-digest");
-
-const CHUNK: usize = 64 * 1024;
 
 /// "Pulling blobs" and "Checking if content exists in the registry".
 pub async fn get(
@@ -50,7 +45,7 @@ pub async fn get(
         .ok_or(Error::BlobUnknown)?;
     Ok(match Range::requested(request.headers(), size) {
         Range::Full => {
-            let mut response = blob(StatusCode::OK, FileBody::new(file, 0, size));
+            let mut response = blob(StatusCode::OK, file_body(file, 0, size));
             // Not on a 206: "Pulling blobs" asks that it match the body.
             response
                 .headers_mut()
@@ -60,7 +55,7 @@ pub async fn get(
         Range::Part { first, last } => {
             let mut response = blob(
                 StatusCode::PARTIAL_CONTENT,
-                FileBody::new(file, first, last - first + 1),
+                file_body(file, first, last - first + 1),
             );
             let content_range = format!("bytes {first}-{last}/{size}");
             response
@@ -91,75 +86,20 @@ fn blob(status: StatusCode, body: impl Into<Body>) -> Response<Body> {
     response
 }
 
-/// Its exact size hint makes hyper send `Content-Length`.
-struct FileBody {
-    file: Arc<File>,
-    offset: u64,
-    len: u64,
-    reading: Option<JoinHandle<io::Result<Bytes>>>,
-}
-
-impl FileBody {
-    fn new(file: File, offset: u64, len: u64) -> Self {
-        Self {
-            file: Arc::new(file),
-            offset,
-            len,
-            reading: None,
-        }
-    }
-}
-
-impl From<FileBody> for Body {
-    fn from(body: FileBody) -> Self {
-        body.boxed_unsync()
-    }
-}
-
-impl hyper::body::Body for FileBody {
-    type Data = Bytes;
-    type Error = io::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        let this = self.get_mut();
-        if this.len == 0 {
-            return Poll::Ready(None);
-        }
-        let chunk = usize::try_from(this.len).map_or(CHUNK, |len| len.min(CHUNK));
-        let reading = this.reading.get_or_insert_with(|| {
-            let (file, offset) = (Arc::clone(&this.file), this.offset);
+/// Reads the file on blocking threads.
+fn file_body(file: File, offset: u64, len: u64) -> SizedBody {
+    let file = Arc::new(file);
+    SizedBody::new(offset, len, move |offset, len| {
+        let file = Arc::clone(&file);
+        async move {
             tokio::task::spawn_blocking(move || {
-                let mut data = vec![0; chunk];
-                // Fails on a file shorter than its row says, which hyper
-                // answers by closing the connection.
+                let mut data = vec![0; len];
+                // Fails on a file shorter than its row says.
                 file.read_exact_at(&mut data, offset)?;
                 Ok(Bytes::from(data))
             })
-        });
-        let read =
-            ready!(Pin::new(reading).poll(cx)).unwrap_or_else(|err| Err(io::Error::other(err)));
-        this.reading = None;
-        Poll::Ready(Some(match read {
-            Ok(data) => {
-                this.offset += data.len() as u64;
-                this.len -= data.len() as u64;
-                Ok(Frame::data(data))
-            }
-            Err(err) => {
-                this.len = 0;
-                Err(err)
-            }
-        }))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.len == 0
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.len)
-    }
+            .await
+            .unwrap_or_else(|err| Err(io::Error::other(err)))
+        }
+    })
 }

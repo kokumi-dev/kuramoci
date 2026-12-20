@@ -379,13 +379,13 @@ fn sync_parents(from: &Path, to: &Path) -> Result<(), Error> {
 /// "Registered algorithms" of the Image Spec. Kuramoci cannot check a digest
 /// of any other algorithm.
 #[derive(Debug)]
-enum Hasher {
+pub(super) enum Hasher {
     Sha256(Sha256),
     Sha512(Sha512),
 }
 
 impl Hasher {
-    fn new(digest: &Digest) -> Option<Self> {
+    pub(super) fn new(digest: &Digest) -> Option<Self> {
         match digest.algorithm() {
             "sha256" => Some(Self::Sha256(Sha256::new())),
             "sha512" => Some(Self::Sha512(Sha512::new())),
@@ -393,7 +393,7 @@ impl Hasher {
         }
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub(super) fn update(&mut self, data: &[u8]) {
         match self {
             Self::Sha256(hasher) => hasher.update(data),
             Self::Sha512(hasher) => hasher.update(data),
@@ -401,7 +401,7 @@ impl Hasher {
     }
 
     /// The encoded part of the digest.
-    fn finish(self) -> String {
+    pub(super) fn finish(self) -> String {
         match self {
             Self::Sha256(hasher) => to_hex(&hasher.finalize()),
             Self::Sha512(hasher) => to_hex(&hasher.finalize()),

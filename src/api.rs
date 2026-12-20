@@ -1,6 +1,7 @@
 //! The HTTP API of the OCI Distribution Specification v1.1.1, section "API".
 
 mod blobs;
+mod body;
 mod error;
 mod manifests;
 mod query;
@@ -20,7 +21,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode};
 
-use crate::storage::Store;
+use crate::storage::{PushError, Store};
 use error::Error;
 use route::Route;
 
@@ -93,10 +94,14 @@ impl Api {
                 _ => Err(Error::MethodNotAllowed("GET, HEAD, PATCH, PUT")),
             },
             Route::Manifest { name, reference } => match *request.method() {
-                Method::GET | Method::HEAD => manifests::get(&name, &reference, &request).await,
-                Method::PUT => manifests::put(&name, &reference, request).await,
-                Method::DELETE => manifests::delete(&name, &reference).await,
-                _ => Err(Error::MethodNotAllowed("GET, HEAD, PUT, DELETE")),
+                Method::GET | Method::HEAD => {
+                    manifests::get(self, &name, &reference, &request).await
+                }
+                Method::PUT => manifests::put(self, &name, &reference, request).await,
+                // Which deletes Kuramoci supports is not decided yet (ADR 2),
+                // and "Deleting tags" and "Deleting Manifests" allow 405 for
+                // disabled deletes.
+                _ => Err(Error::MethodNotAllowed("GET, HEAD, PUT")),
             },
             Route::Tags { name } => match *request.method() {
                 Method::GET | Method::HEAD => tags::list(&name, &request).await,
@@ -107,6 +112,43 @@ impl Api {
                 _ => Err(Error::MethodNotAllowed("GET, HEAD")),
             },
         }
+    }
+}
+
+/// `None` at the end of the body, `broken` if the body breaks off. hyper's
+/// header timeout ends once the headers are in, so a body that stops arriving
+/// needs a timeout of its own.
+async fn next_data(
+    body: &mut Incoming,
+    timeout: Duration,
+    broken: Error,
+) -> Result<Option<Bytes>, Error> {
+    loop {
+        let frame = tokio::time::timeout(timeout, body.frame())
+            .await
+            .map_err(|_| Error::RequestTimeout)?;
+        match frame {
+            None => return Ok(None),
+            Some(Err(_)) => return Err(broken),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    return Ok(Some(data));
+                }
+            }
+        }
+    }
+}
+
+fn push_error(err: PushError) -> Error {
+    match err {
+        PushError::DigestUnsupported => Error::DigestUnsupported,
+        PushError::UploadUnknown => Error::UploadUnknown,
+        PushError::OutOfOrder => Error::OutOfOrder,
+        PushError::DigestMismatch => Error::DigestMismatch,
+        PushError::ManifestInvalid => Error::ManifestInvalid,
+        PushError::ManifestTooLarge => Error::ManifestTooLarge,
+        PushError::ManifestBlobUnknown => Error::ManifestBlobUnknown,
+        PushError::Storage(err) => internal(err),
     }
 }
 

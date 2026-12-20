@@ -5,13 +5,13 @@ use std::io::Write as _;
 use std::net::TcpStream;
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ureq::http::{Request, Response};
 
 use crate::support::{
-    Kuramoci, NAME, TIMEOUT, agent, content, error, header, read, read_status_line, send, sha256,
-    start_upload,
+    Kuramoci, NAME, agent, content, error, header, read, read_status_line, send, sha256,
+    start_upload, wait_until,
 };
 
 #[test]
@@ -559,14 +559,6 @@ fn finish(kuramoci: &Kuramoci, session: &str, content: &[u8]) {
     assert_eq!(put.status(), 201, "{}", String::from_utf8_lossy(put.body()));
     let blob = header(&put, "location").to_owned();
     assert_eq!(send(kuramoci, "GET", &blob, &[]).body(), content);
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + TIMEOUT;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn len(file: &Path) -> u64 {

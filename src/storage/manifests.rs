@@ -1,0 +1,399 @@
+//! Manifests, their references and tags. "Pushing Manifests" and "Pulling
+//! manifests", ADR 1, points 1 and 4.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::path::PathBuf;
+
+use hyper::body::Bytes;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+
+use super::blobs::Hasher;
+use super::uploads::Batched;
+use super::{Error, PushError, Store, blocking, discard};
+use crate::manifest::{Manifest, MediaType, Target};
+use crate::reference::{Digest, Name, Reference, Tag, UploadId};
+
+/// "Pushing Manifests": "Client and registry implementations SHOULD expect to
+/// be able to support manifest pushes of at least 4 megabytes."
+const MAX_SIZE: u64 = 4 * 1024 * 1024;
+
+/// How many manifest pushes may hold their content in memory at once, each up
+/// to `MAX_SIZE` and the references parsed from it. A push waits for a permit
+/// only once its content has arrived, and then does only local work: it reads,
+/// checks and stores the content. The database stores one manifest at a time,
+/// and two let one push be read and parsed while another is stored.
+pub(super) const IN_MEMORY: usize = 2;
+
+/// A manifest as a pull finds it, without its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredManifest {
+    pub digest: Digest,
+    pub media_type: String,
+    pub size: u64,
+}
+
+/// A manifest push while its content arrives. The content waits in a file in
+/// `uploads/` that no row names, so that a client that sends it slowly holds
+/// no more memory than a blob push does. The file goes when the push ends, or
+/// at the next start (ADR 1, point 3). It is not synced, since the database
+/// keeps the manifest.
+#[derive(Debug)]
+pub struct ManifestWriter {
+    store: Store,
+    id: UploadId,
+    file: Batched<File>,
+    received: u64,
+}
+
+impl Store {
+    /// "Pushing Manifests", for a body that says it holds at least `declared`
+    /// bytes. A digest that cannot be checked is refused before the body
+    /// arrives, as for blobs.
+    pub async fn start_manifest_push(
+        &self,
+        reference: &Reference,
+        declared: u64,
+    ) -> Result<ManifestWriter, PushError> {
+        if declared > MAX_SIZE {
+            return Err(PushError::ManifestTooLarge);
+        }
+        if let Reference::Digest(digest) = reference
+            && Hasher::new(digest).is_none()
+        {
+            return Err(PushError::DigestUnsupported);
+        }
+        let (id, file) = self.create_upload_file().await?;
+        let path = self.upload_path(&id);
+        Ok(ManifestWriter {
+            store: self.clone(),
+            id,
+            file: Batched::new(file, path),
+            received: 0,
+        })
+    }
+
+    pub async fn find_manifest(
+        &self,
+        name: &Name,
+        reference: &Reference,
+    ) -> Result<Option<StoredManifest>, Error> {
+        let (name, reference) = (name.clone(), reference.clone());
+        let found = self
+            .0
+            .database
+            .read(move |connection| find(connection, &name, &reference))
+            .await?;
+        // Kuramoci stores valid digests only. Another one counts as absent.
+        Ok(found.and_then(|(digest, media_type, size)| {
+            Some(StoredManifest {
+                digest: Digest::parse(&digest)?,
+                media_type,
+                size,
+            })
+        }))
+    }
+
+    /// `len` bytes of a manifest's content from `offset`, so that a pull reads
+    /// it in chunks, as it reads blobs. `None` if the manifest is gone.
+    /// Incremental BLOB I/O copies one chunk out of the row, where selecting
+    /// the column would copy all of it.
+    pub async fn read_manifest(
+        &self,
+        name: &Name,
+        digest: &Digest,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Bytes>, Error> {
+        let (name, digest) = (name.clone(), digest.clone());
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        self.0
+            .database
+            .read(move |connection| {
+                // The row id and the content come from one snapshot.
+                let transaction = connection.transaction()?;
+                let Some(row) = row_id(&transaction, &name, &digest)? else {
+                    return Ok(None);
+                };
+                let blob = transaction.blob_open(
+                    rusqlite::MAIN_DB,
+                    c"manifests",
+                    c"content",
+                    row,
+                    true,
+                )?;
+                let mut data = vec![0; len];
+                blob.read_at_exact(&mut data, offset)?;
+                drop(blob);
+                transaction.commit()?;
+                Ok(Some(Bytes::from(data)))
+            })
+            .await
+    }
+}
+
+impl ManifestWriter {
+    pub async fn write(&mut self, data: Bytes) -> Result<(), PushError> {
+        self.received += data.len() as u64;
+        if self.received > MAX_SIZE {
+            return Err(PushError::ManifestTooLarge);
+        }
+        Ok(self.file.write(data).await?)
+    }
+
+    /// Checks the content and stores it in one transaction (ADR 1, point 1).
+    /// `content_type` is the type that the `Content-Type` of the push names.
+    /// Returns the manifest's digest.
+    pub async fn publish(
+        mut self,
+        name: &Name,
+        reference: &Reference,
+        content_type: Option<MediaType>,
+    ) -> Result<Digest, PushError> {
+        let published = self.check_and_store(name, reference, content_type).await;
+        discard(self.path()).await;
+        published
+    }
+
+    pub async fn abandon(self) {
+        discard(self.path()).await;
+    }
+
+    async fn check_and_store(
+        &mut self,
+        name: &Name,
+        reference: &Reference,
+        content_type: Option<MediaType>,
+    ) -> Result<Digest, PushError> {
+        drop(self.file.finish().await?);
+        let _in_memory = self
+            .store
+            .0
+            .manifests_in_memory
+            .acquire()
+            .await
+            // Only a closed semaphore fails, and this one is never closed.
+            .map_err(|_| Error::Interrupted)?;
+        let (path, checked) = (self.path(), reference.clone());
+        let (digest, manifest, content) = blocking(move || {
+            let content = fs::read(&path).map_err(Error::io("read", &path))?;
+            let digest = digest_of(&checked, &content)?;
+            let manifest =
+                Manifest::parse(&content, content_type).ok_or(PushError::ManifestInvalid)?;
+            Ok::<_, PushError>((digest, manifest, content))
+        })
+        .await??;
+        let tag = match reference {
+            Reference::Tag(tag) => Some(tag.clone()),
+            Reference::Digest(_) => None,
+        };
+        let (name, stored) = (name.clone(), digest.clone());
+        self.store
+            .0
+            .database
+            .write(move |connection| {
+                store(
+                    connection,
+                    &name,
+                    &stored,
+                    tag.as_ref(),
+                    &manifest,
+                    &content,
+                )
+            })
+            .await??;
+        Ok(digest)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.store.upload_path(&self.id)
+    }
+}
+
+/// A push by digest is refused if the content has another digest. A push by
+/// tag gets the SHA-256 digest.
+fn digest_of(reference: &Reference, content: &[u8]) -> Result<Digest, PushError> {
+    let Reference::Digest(digest) = reference else {
+        return Ok(Digest::sha256(content));
+    };
+    let mut hasher = Hasher::new(digest).ok_or(PushError::DigestUnsupported)?;
+    hasher.update(content);
+    if hasher.finish() == digest.encoded() {
+        Ok(digest.clone())
+    } else {
+        Err(PushError::DigestMismatch)
+    }
+}
+
+/// Stores the manifest and moves the tag, unless `refusal` names a reason not
+/// to. The first push to a repository creates it.
+fn store(
+    connection: &mut Connection,
+    name: &Name,
+    digest: &Digest,
+    tag: Option<&Tag>,
+    manifest: &Manifest,
+    content: &[u8],
+) -> rusqlite::Result<Result<(), PushError>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "INSERT INTO repositories (name, kind) VALUES (?1, 'pushed')
+         ON CONFLICT (name) DO NOTHING",
+        [name.as_str()],
+    )?;
+    let repository: i64 = transaction.query_row(
+        "SELECT id FROM repositories WHERE name = ?1",
+        [name.as_str()],
+        |row| row.get(0),
+    )?;
+    let stored: Option<String> = transaction
+        .query_row(
+            "SELECT media_type FROM manifests WHERE repository_id = ?1 AND digest = ?2",
+            (repository, digest.as_str()),
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(refusal) = refusal(&transaction, repository, stored.as_deref(), manifest)? {
+        transaction.rollback()?;
+        return Ok(Err(refusal));
+    }
+    if stored.is_none() {
+        transaction.execute(
+            "INSERT INTO manifests (repository_id, digest, media_type, content)
+             VALUES (?1, ?2, ?3, ?4)",
+            (
+                repository,
+                digest.as_str(),
+                manifest.media_type().as_str(),
+                content,
+            ),
+        )?;
+        record_references(&transaction, repository, digest, manifest.targets())?;
+    }
+    if let Some(tag) = tag {
+        transaction.execute(
+            "INSERT INTO tags (repository_id, name, manifest) VALUES (?1, ?2, ?3)
+             ON CONFLICT (repository_id, name) DO UPDATE SET manifest = excluded.manifest",
+            (repository, tag.as_str(), digest.as_str()),
+        )?;
+    }
+    transaction.commit()?;
+    Ok(Ok(()))
+}
+
+/// Without a `mediaType` field, the same content can be a manifest of another
+/// type, with other references. A push may not change the type of a manifest
+/// that the repository holds (`stored`), so that its tags keep serving what
+/// they served. The check of the references runs in the transaction that
+/// stores the manifest, so that garbage collection cannot remove one in
+/// between (ADR 2, point 3).
+fn refusal(
+    transaction: &Transaction<'_>,
+    repository: i64,
+    stored: Option<&str>,
+    manifest: &Manifest,
+) -> rusqlite::Result<Option<PushError>> {
+    if stored.is_some_and(|stored| stored != manifest.media_type().as_str()) {
+        return Ok(Some(PushError::ManifestInvalid));
+    }
+    let held = holds_all(transaction, repository, manifest.targets())?;
+    Ok((!held).then_some(PushError::ManifestBlobUnknown))
+}
+
+/// ADR 1, point 4. A damaged blob counts as absent (point 3), and a layer that
+/// clients do not push is not needed. Stops at the first target missing.
+fn holds_all(
+    transaction: &Transaction<'_>,
+    repository: i64,
+    targets: &HashSet<Target>,
+) -> rusqlite::Result<bool> {
+    let mut blob = transaction.prepare(
+        "SELECT EXISTS (SELECT 1 FROM blobs
+         WHERE repository_id = ?1 AND digest = ?2 AND NOT damaged)",
+    )?;
+    let mut manifest = transaction.prepare(
+        "SELECT EXISTS (SELECT 1 FROM manifests WHERE repository_id = ?1 AND digest = ?2)",
+    )?;
+    for target in targets {
+        let held = match target {
+            Target::Blob(digest) => {
+                blob.query_row((repository, digest.as_str()), |row| row.get(0))?
+            }
+            Target::Manifest(digest) => {
+                manifest.query_row((repository, digest.as_str()), |row| row.get(0))?
+            }
+            Target::NotPushed(_) => true,
+        };
+        if !held {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Records every target, also the layers that clients do not push: a client
+/// may still pull such a layer from the registry if the registry holds it
+/// ("Non-Distributable Layers").
+fn record_references(
+    transaction: &Transaction<'_>,
+    repository: i64,
+    manifest: &Digest,
+    targets: &HashSet<Target>,
+) -> rusqlite::Result<()> {
+    let mut insert = transaction.prepare(
+        "INSERT INTO manifest_references (repository_id, manifest, kind, digest)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+    )?;
+    for target in targets {
+        let (kind, digest) = match target {
+            Target::Blob(digest) | Target::NotPushed(digest) => ("blob", digest),
+            Target::Manifest(digest) => ("manifest", digest),
+        };
+        insert.execute((repository, manifest.as_str(), kind, digest.as_str()))?;
+    }
+    Ok(())
+}
+
+fn find(
+    connection: &Connection,
+    name: &Name,
+    reference: &Reference,
+) -> rusqlite::Result<Option<(String, String, u64)>> {
+    let (query, key) = match reference {
+        Reference::Tag(tag) => (
+            "SELECT manifests.digest, manifests.media_type, length(manifests.content)
+             FROM tags
+             JOIN repositories ON repositories.id = tags.repository_id
+             JOIN manifests ON manifests.repository_id = tags.repository_id
+                 AND manifests.digest = tags.manifest
+             WHERE repositories.name = ?1 AND tags.name = ?2",
+            tag.as_str(),
+        ),
+        Reference::Digest(digest) => (
+            "SELECT manifests.digest, manifests.media_type, length(manifests.content)
+             FROM manifests
+             JOIN repositories ON repositories.id = manifests.repository_id
+             WHERE repositories.name = ?1 AND manifests.digest = ?2",
+            digest.as_str(),
+        ),
+    };
+    connection
+        .query_row(query, (name.as_str(), key), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+}
+
+/// Incremental BLOB I/O needs the row id, which a table without `WITHOUT
+/// ROWID` has.
+fn row_id(connection: &Connection, name: &Name, digest: &Digest) -> rusqlite::Result<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT manifests.rowid FROM manifests
+             JOIN repositories ON repositories.id = manifests.repository_id
+             WHERE repositories.name = ?1 AND manifests.digest = ?2",
+            (name.as_str(), digest.as_str()),
+            |row| row.get(0),
+        )
+        .optional()
+}

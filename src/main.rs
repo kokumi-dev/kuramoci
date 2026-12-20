@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod manifest;
 mod reference;
 mod server;
 mod storage;
