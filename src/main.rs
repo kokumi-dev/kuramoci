@@ -8,6 +8,7 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use api::Api;
 use config::{Command, Config};
 use server::{Server, Signals, Stopped};
 use storage::DataDir;
@@ -45,7 +46,8 @@ fn run(config: &Config) -> Result<ExitCode, Box<dyn Error>> {
         .enable_all()
         .build()?;
     let exit = runtime.block_on(async {
-        let server = Server::bind(config).await?;
+        let api = Api::new(data_dir.store(), config.body_timeout);
+        let server = Server::bind(config, api).await?;
         // Before the address is printed: whoever reads it may send a signal.
         let mut signals = Signals::install()?;
         // `writeln!` because `println!` panics if stdout is closed.

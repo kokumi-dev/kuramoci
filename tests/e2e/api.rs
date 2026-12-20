@@ -1,6 +1,6 @@
 use ureq::http::{Request, Response};
 
-use crate::support::{Kuramoci, agent};
+use crate::support::{Kuramoci, agent, error};
 
 /// A name that contains every word that follows a name in a path, so that
 /// only a path read from its end finds the endpoint.
@@ -42,23 +42,13 @@ fn paths_outside_the_api_answer_404() {
 fn valid_requests_answer_name_unknown() {
     let kuramoci = Kuramoci::start(&[]);
     let requests = [
-        ("GET", format!("/v2/{NAME}/blobs/{DIGEST}")),
-        ("HEAD", format!("/v2/{NAME}/blobs/{DIGEST}")),
         ("GET", format!("/v2/{NAME}/manifests/latest")),
         ("HEAD", format!("/v2/{NAME}/manifests/{DIGEST}")),
-        ("POST", format!("/v2/{NAME}/blobs/uploads/")),
-        ("POST", format!("/v2/{NAME}/blobs/uploads/?digest={DIGEST}")),
         ("PATCH", format!("/v2/{NAME}/blobs/uploads/1")),
-        ("PUT", format!("/v2/{NAME}/blobs/uploads/1?digest={DIGEST}")),
         ("PUT", format!("/v2/{NAME}/manifests/latest")),
         ("GET", format!("/v2/{NAME}/tags/list")),
         ("GET", format!("/v2/{NAME}/tags/list?n=1&last=a")),
         ("DELETE", format!("/v2/{NAME}/manifests/{DIGEST}")),
-        ("DELETE", format!("/v2/{NAME}/blobs/{DIGEST}")),
-        (
-            "POST",
-            format!("/v2/{NAME}/blobs/uploads/?mount={DIGEST}&from=b"),
-        ),
         ("GET", format!("/v2/{NAME}/referrers/{DIGEST}")),
         (
             "GET",
@@ -83,7 +73,7 @@ fn other_methods_answer_405_with_allow() {
     let kuramoci = Kuramoci::start(&[]);
     let routes = [
         ("/v2/".to_owned(), "GET, HEAD"),
-        (format!("/v2/{NAME}/blobs/{DIGEST}"), "GET, HEAD, DELETE"),
+        (format!("/v2/{NAME}/blobs/{DIGEST}"), "GET, HEAD"),
         (format!("/v2/{NAME}/blobs/uploads/"), "POST"),
         (
             format!("/v2/{NAME}/blobs/uploads/1"),
@@ -106,6 +96,10 @@ fn other_methods_answer_405_with_allow() {
     // The spec has no endpoint to cancel an upload.
     let response = send(&kuramoci, "DELETE", "/v2/a/blobs/uploads/1");
     assert_eq!(response.status(), 405);
+    // "Deleting Blobs" allows 405 while deletes are disabled.
+    let response = send(&kuramoci, "DELETE", &format!("/v2/a/blobs/{DIGEST}"));
+    assert_eq!(response.status(), 405);
+    assert_eq!(response.headers()["allow"], "GET, HEAD");
 }
 
 #[test]
@@ -160,8 +154,4 @@ fn send(kuramoci: &Kuramoci, method: &str, path: &str) -> Response<String> {
     let (parts, mut body) = response.into_parts();
     let body = body.read_to_string().expect("read the body");
     Response::from_parts(parts, body)
-}
-
-fn error(code: &str, message: &str) -> String {
-    format!(r#"{{"errors":[{{"code":"{code}","message":"{message}"}}]}}"#)
 }

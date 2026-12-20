@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, DirEntry, File};
+use std::io;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Statement};
@@ -96,6 +97,40 @@ fn recover_uploads(
                 .execute((id, metadata.len()))
                 .map_err(Error::database(database_path))?;
         }
+    }
+    delete_sessions_without_file(uploads, database, database_path)
+}
+
+/// A session's file becomes a blob before the commit that deletes its row, so
+/// a crash or a failed commit in between leaves the row.
+fn delete_sessions_without_file(
+    uploads: &Path,
+    database: &Connection,
+    database_path: &Path,
+) -> Result<(), Error> {
+    let mut select = database
+        .prepare("SELECT id FROM uploads")
+        .map_err(Error::database(database_path))?;
+    let mut without_file = Vec::new();
+    for id in select
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(Error::database(database_path))?
+    {
+        let id = id.map_err(Error::database(database_path))?;
+        let path = uploads.join(&id);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => without_file.push(id),
+            Err(err) => return Err(Error::io("read", &path)(err)),
+        }
+    }
+    let mut delete = database
+        .prepare("DELETE FROM uploads WHERE id = ?1")
+        .map_err(Error::database(database_path))?;
+    for id in without_file {
+        delete
+            .execute([id])
+            .map_err(Error::database(database_path))?;
     }
     Ok(())
 }

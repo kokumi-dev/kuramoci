@@ -22,6 +22,9 @@ applies to you, including its AI policy. In addition:
 - Write everything as if the repository were public: no secrets, no internal
   remarks, and nothing from your conversation in code comments, commits or
   pull request descriptions.
+- Comment inside code only for a reason the code cannot show, such as a hyper
+  quirk, a bound or the spec section that asks for it. Doc comments on items
+  are not limited by this.
 - Write "Kuramoci" in prose and `kuramoci` for the command, crate and image.
 - A target such as a throughput or memory figure stays a goal until a
   reproducible test shows it. Do not present it as achieved.

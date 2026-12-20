@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::api;
+use crate::api::Api;
 use crate::config::Config;
 
 /// Pause after an `accept` error that is not about a single connection, such
@@ -34,6 +34,7 @@ pub struct Server {
     listener: TcpListener,
     http: http1::Builder,
     connections: Arc<Semaphore>,
+    api: Api,
 }
 
 /// How the server stopped.
@@ -47,7 +48,7 @@ pub enum Stopped {
 
 impl Server {
     /// Binds the address in `config`.
-    pub async fn bind(config: &Config) -> io::Result<Self> {
+    pub async fn bind(config: &Config, api: Api) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen).await.map_err(|err| {
             io::Error::new(
                 err.kind(),
@@ -63,6 +64,7 @@ impl Server {
             listener,
             http,
             connections: Arc::new(Semaphore::new(config.max_connections)),
+            api,
         })
     }
 
@@ -106,8 +108,11 @@ impl Server {
     /// Serves one connection on a task of its own, which holds `permit` until
     /// the connection closes.
     fn serve(&self, stream: TcpStream, permit: OwnedSemaphorePermit, graceful: &GracefulShutdown) {
-        let service =
-            service_fn(|request| async { Ok::<_, Infallible>(api::handle(request).await) });
+        let api = self.api.clone();
+        let service = service_fn(move |request| {
+            let api = api.clone();
+            async move { Ok::<_, Infallible>(api.handle(request).await) }
+        });
         let connection = self.http.serve_connection(TokioIo::new(stream), service);
         let connection = graceful.watch(connection);
         tokio::spawn(async move {

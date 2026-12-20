@@ -1,7 +1,9 @@
 //! The data directory, laid out as ADR 1 (`docs/adr/0001-storage.md`)
 //! describes.
 
+mod blobs;
 mod database;
+mod locks;
 mod recovery;
 
 use std::error;
@@ -10,8 +12,15 @@ use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{self, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
+
+pub use blobs::{BlobWriter, PushError};
+use database::Database;
+use locks::Locks;
+
+use crate::reference::{Digest, UploadId};
 
 const DATABASE: &str = "kuramoci.db";
 const LOCK: &str = "lock";
@@ -26,6 +35,7 @@ const UPLOADS: &str = "uploads";
 pub struct DataDir {
     _lock: File,
     foreign_database: Option<PathBuf>,
+    store: Store,
 }
 
 impl DataDir {
@@ -49,11 +59,17 @@ impl DataDir {
             recovery::recover(path, &database)?;
             None
         } else {
-            Some(database_path)
+            Some(database_path.clone())
         };
         Ok(Self {
             _lock: lock,
             foreign_database,
+            store: Store(Arc::new(Shared {
+                dir: path.clone(),
+                database: Database::new(database_path, database),
+                publishing: Locks::default(),
+                uploads: Locks::default(),
+            })),
         })
     }
 
@@ -61,6 +77,38 @@ impl DataDir {
     pub fn foreign_database(&self) -> Option<&Path> {
         self.foreign_database.as_deref()
     }
+
+    pub fn store(&self) -> Store {
+        self.store.clone()
+    }
+}
+
+/// The data directory as handlers use it.
+#[derive(Debug, Clone)]
+pub struct Store(Arc<Shared>);
+
+#[derive(Debug)]
+struct Shared {
+    dir: PathBuf,
+    database: Database,
+    /// ADR 1, point 3.
+    publishing: Locks<Digest>,
+    uploads: Locks<UploadId>,
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    // A panic has been reported by the panic hook already.
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|_| Error::Interrupted)
+}
+
+/// Nothing panics while Kuramoci's mutexes are locked, so what they guard is
+/// intact.
+fn unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn lock(path: &Path) -> Result<File, Error> {
@@ -164,6 +212,9 @@ pub enum Error {
         path: PathBuf,
         journal_mode: String,
     },
+    /// A blocking task panicked, or the runtime stopped it.
+    Interrupted,
+    Random(getrandom::Error),
 }
 
 impl Error {
@@ -209,6 +260,8 @@ impl fmt::Display for Error {
                 "{} cannot use WAL mode, SQLite left it in {journal_mode} mode",
                 path.display()
             ),
+            Self::Interrupted => write!(f, "a storage task was interrupted"),
+            Self::Random(source) => write!(f, "cannot get random bytes: {source}"),
         }
     }
 }

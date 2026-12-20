@@ -16,6 +16,7 @@ Options:
       --data-dir <PATH>           Directory for content [default: /var/lib/kuramoci]
       --listen <IP:PORT>          Address to listen on [default: 127.0.0.1:5000]
       --header-timeout <SECONDS>  Time a client has to send request headers [default: 30]
+      --body-timeout <SECONDS>    Time a request body may pause [default: 30]
       --max-connections <NUMBER>  Connections served at once, others wait [default: 256]
   -h, --help                      Print this help
 ";
@@ -34,6 +35,7 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Also limits how long a connection may stay idle between requests.
     pub header_timeout: Duration,
+    pub body_timeout: Duration,
     pub max_connections: usize,
 }
 
@@ -45,6 +47,7 @@ impl Default for Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000),
             // hyper's default.
             header_timeout: Duration::from_secs(30),
+            body_timeout: Duration::from_secs(30),
             // Leaves file descriptors for storage below the common limit of 1024.
             max_connections: 256,
         }
@@ -73,19 +76,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
             Some("--listen") => {
                 config.listen = value(&mut args, "--listen", "an IP address and port", Some)?;
             }
-            // The upper bound keeps hyper's deadline, now plus the timeout,
-            // from overflowing.
             Some("--header-timeout") => {
-                config.header_timeout = value(
-                    &mut args,
-                    "--header-timeout",
-                    "1 to 3600",
-                    |seconds: u64| {
-                        (1..=3600)
-                            .contains(&seconds)
-                            .then_some(Duration::from_secs(seconds))
-                    },
-                )?;
+                config.header_timeout = timeout(&mut args, "--header-timeout")?;
+            }
+            Some("--body-timeout") => {
+                config.body_timeout = timeout(&mut args, "--body-timeout")?;
             }
             // tokio's semaphore panics above `MAX_PERMITS`.
             Some("--max-connections") => {
@@ -104,6 +99,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
         }
     }
     Ok(Command::Run(config))
+}
+
+/// The upper bound keeps a deadline, now plus the timeout, from overflowing.
+fn timeout(
+    args: &mut impl Iterator<Item = OsString>,
+    option: &'static str,
+) -> Result<Duration, UsageError> {
+    value(args, option, "1 to 3600", |seconds: u64| {
+        (1..=3600)
+            .contains(&seconds)
+            .then_some(Duration::from_secs(seconds))
+    })
 }
 
 /// Takes the value of `option` from `args` and parses it. `check` returns
@@ -176,6 +183,8 @@ mod tests {
             "[::1]:0",
             "--header-timeout",
             "3600",
+            "--body-timeout",
+            "1",
             "--max-connections",
             "1",
         ];
@@ -183,6 +192,7 @@ mod tests {
             data_dir: PathBuf::from("data"),
             listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
             header_timeout: Duration::from_secs(3600),
+            body_timeout: Duration::from_secs(1),
             max_connections: 1,
         };
         assert_eq!(parse_args(&args), Ok(Command::Run(expected)));
@@ -195,6 +205,7 @@ mod tests {
             ["--listen", "localhost:5000"],
             ["--header-timeout", "0"],
             ["--header-timeout", "3601"],
+            ["--body-timeout", "0"],
             ["--max-connections", "0"],
         ] {
             let result = parse_args(&args);
