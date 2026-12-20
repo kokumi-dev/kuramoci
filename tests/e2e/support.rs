@@ -59,6 +59,14 @@ impl Kuramoci {
         stream
     }
 
+    /// Waits until `kuramoci` has accepted the connections opened so far, so
+    /// that a signal cannot drop them from the listen backlog. It accepts in
+    /// order, so it has once it answers a new connection.
+    pub fn wait_until_accepted(&self) {
+        let mut stream = self.connect();
+        assert_eq!(get_v2(&mut stream), OK);
+    }
+
     /// Sends SIGTERM.
     pub fn terminate(&self) {
         let pid = self.child.id().to_string();

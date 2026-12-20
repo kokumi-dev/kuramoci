@@ -5,7 +5,6 @@
 //! and a client can hold a connection open without ever sending a request.
 
 use std::convert::Infallible;
-use std::future::ready;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -107,7 +106,8 @@ impl Server {
     /// Serves one connection on a task of its own, which holds `permit` until
     /// the connection closes.
     fn serve(&self, stream: TcpStream, permit: OwnedSemaphorePermit, graceful: &GracefulShutdown) {
-        let service = service_fn(|request| ready(Ok::<_, Infallible>(api::handle(&request))));
+        let service =
+            service_fn(|request| async { Ok::<_, Infallible>(api::handle(request).await) });
         let connection = self.http.serve_connection(TokioIo::new(stream), service);
         let connection = graceful.watch(connection);
         tokio::spawn(async move {
