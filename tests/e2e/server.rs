@@ -86,6 +86,7 @@ fn finishes_a_started_request_after_sigterm() {
     stream
         .write_all(PARTIAL_REQUEST)
         .expect("send a partial request");
+    kuramoci.wait_until_accepted();
     kuramoci.terminate();
     kuramoci.wait_until_refusing();
 
@@ -106,6 +107,7 @@ fn a_second_sigterm_exits_without_waiting() {
     stream
         .write_all(PARTIAL_REQUEST)
         .expect("send a partial request");
+    kuramoci.wait_until_accepted();
     kuramoci.terminate();
     kuramoci.wait_until_refusing();
 
