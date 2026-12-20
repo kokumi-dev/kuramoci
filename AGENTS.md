@@ -16,7 +16,6 @@ applies to you, including its AI policy. In addition:
 
 - Test behaviour end to end first: start `kuramoci` and use it over HTTP, as a
   client would, with the tests in `tests/`. Keep unit tests short and precise.
-- `just conformance` runs the OCI conformance suite against a running registry.
 
 ## Writing
 

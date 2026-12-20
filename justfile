@@ -34,6 +34,6 @@ spec:
     curl -fsSL https://github.com/opencontainers/distribution-spec/archive/refs/tags/{{ distribution_spec }}.tar.gz | tar -xz --strip-components=1 -C target/spec/distribution-spec
     curl -fsSL https://github.com/opencontainers/image-spec/archive/refs/tags/{{ image_spec }}.tar.gz | tar -xz --strip-components=1 -C target/spec/image-spec
 
-# Run the OCI conformance suite against a running registry. OCI_* variables override the defaults.
-conformance registry="localhost:5000":
-    scripts/conformance.sh {{ registry }}
+# Run the OCI conformance suite against kuramoci and compare with tests/conformance-results.yaml. OCI_* variables override the defaults.
+conformance:
+    scripts/conformance.sh
