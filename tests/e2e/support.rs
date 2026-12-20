@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -5,7 +6,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest as _, Sha256, Sha512};
 use tempfile::TempDir;
+use ureq::http::{Request, Response};
 
 /// How long a test waits for a response or an exit before it fails.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -180,4 +183,74 @@ pub fn read_until_closed(stream: &mut TcpStream) -> Vec<u8> {
 /// The body of an error response, "Error Codes".
 pub fn error(code: &str, message: &str) -> String {
     format!(r#"{{"errors":[{{"code":"{code}","message":"{message}"}}]}}"#)
+}
+
+/// A name that contains every word that follows a name in a path, so that
+/// only a path read from its end finds the endpoint.
+pub const NAME: &str = "a/blobs/uploads/manifests/tags/list/referrers";
+
+/// Returns the location of the session.
+pub fn start_upload(kuramoci: &Kuramoci, repository: &str) -> String {
+    let post = send(
+        kuramoci,
+        "POST",
+        &format!("/v2/{repository}/blobs/uploads/"),
+        &[],
+    );
+    assert_eq!(post.status(), 202);
+    header(&post, "location").to_owned()
+}
+
+pub fn send(
+    kuramoci: &Kuramoci,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Response<Vec<u8>> {
+    let mut request = Request::builder().method(method).uri(kuramoci.url(path));
+    for &(name, value) in headers {
+        request = request.header(name, value);
+    }
+    let request = request.body(()).expect("build the request");
+    read(agent().run(request).expect(path))
+}
+
+pub fn read(response: Response<ureq::Body>) -> Response<Vec<u8>> {
+    let (parts, mut body) = response.into_parts();
+    let body = body.read_to_vec().expect("read the body");
+    Response::from_parts(parts, body)
+}
+
+/// Empty if the header is missing.
+pub fn header<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
+    response
+        .headers()
+        .get(name)
+        .map_or("", |value| value.to_str().expect("a visible ASCII value"))
+}
+
+/// Bytes that do not repeat every few bytes.
+pub fn content(len: usize) -> Vec<u8> {
+    let mut byte: u8 = 1;
+    (0..len)
+        .map(|_| {
+            byte = byte.wrapping_mul(31).wrapping_add(7);
+            byte
+        })
+        .collect()
+}
+
+pub fn sha256(content: &[u8]) -> String {
+    format!("sha256:{}", hex(&Sha256::digest(content)))
+}
+
+pub fn sha512(content: &[u8]) -> String {
+    format!("sha512:{}", hex(&Sha512::digest(content)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }

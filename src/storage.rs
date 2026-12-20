@@ -5,7 +5,9 @@ mod blobs;
 mod database;
 mod locks;
 mod recovery;
+mod uploads;
 
+use std::convert::identity;
 use std::error;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
@@ -16,9 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
 
-pub use blobs::{BlobWriter, PushError};
+pub use blobs::BlobWriter;
 use database::Database;
 use locks::Locks;
+pub use uploads::Chunk;
+use uploads::LastUse;
 
 use crate::reference::{Digest, UploadId};
 
@@ -61,6 +65,7 @@ impl DataDir {
         } else {
             Some(database_path.clone())
         };
+        let last_use = LastUse::load(&database).map_err(Error::database(&database_path))?;
         Ok(Self {
             _lock: lock,
             foreign_database,
@@ -69,6 +74,7 @@ impl DataDir {
                 database: Database::new(database_path, database),
                 publishing: Locks::default(),
                 uploads: Locks::default(),
+                last_use,
             })),
         })
     }
@@ -94,6 +100,7 @@ struct Shared {
     /// ADR 1, point 3.
     publishing: Locks<Digest>,
     uploads: Locks<UploadId>,
+    last_use: LastUse,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -192,6 +199,20 @@ fn sync_dir(path: &Path) -> Result<(), Error> {
         .map_err(Error::io("sync", path))
 }
 
+/// A failure is only reported: the clean-up at the next start deletes the
+/// file, since no row names it.
+pub(super) async fn discard(path: PathBuf) {
+    let result = blocking(move || match fs::remove_file(&path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(Error::io("delete", &path)(err)),
+        _ => Ok(()),
+    })
+    .await
+    .and_then(identity);
+    if let Err(err) = result {
+        crate::report(&err.to_string());
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io {
@@ -267,3 +288,19 @@ impl fmt::Display for Error {
 }
 
 impl error::Error for Error {}
+
+#[derive(Debug)]
+pub enum PushError {
+    DigestUnsupported,
+    UploadUnknown,
+    /// A chunk that does not start at the session's committed offset.
+    OutOfOrder,
+    DigestMismatch,
+    Storage(Error),
+}
+
+impl From<Error> for PushError {
+    fn from(err: Error) -> Self {
+        Self::Storage(err)
+    }
+}

@@ -10,3 +10,4 @@ mod memory;
 mod server;
 mod storage;
 mod support;
+mod uploads;

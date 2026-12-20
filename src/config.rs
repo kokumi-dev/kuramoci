@@ -17,6 +17,7 @@ Options:
       --listen <IP:PORT>          Address to listen on [default: 127.0.0.1:5000]
       --header-timeout <SECONDS>  Time a client has to send request headers [default: 30]
       --body-timeout <SECONDS>    Time a request body may pause [default: 30]
+      --upload-timeout <SECONDS>  Time an upload may go unused before it is deleted [default: 86400]
       --max-connections <NUMBER>  Connections served at once, others wait [default: 256]
   -h, --help                      Print this help
 ";
@@ -36,6 +37,7 @@ pub struct Config {
     /// Also limits how long a connection may stay idle between requests.
     pub header_timeout: Duration,
     pub body_timeout: Duration,
+    pub upload_timeout: Duration,
     pub max_connections: usize,
 }
 
@@ -48,6 +50,9 @@ impl Default for Config {
             // hyper's default.
             header_timeout: Duration::from_secs(30),
             body_timeout: Duration::from_secs(30),
+            // A day: long enough to resume after an outage, short enough that
+            // abandoned uploads give their space back.
+            upload_timeout: Duration::from_hours(24),
             // Leaves file descriptors for storage below the common limit of 1024.
             max_connections: 256,
         }
@@ -82,6 +87,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
             Some("--body-timeout") => {
                 config.body_timeout = timeout(&mut args, "--body-timeout")?;
             }
+            Some("--upload-timeout") => {
+                // A week at most, so that abandoned uploads give their space
+                // back.
+                config.upload_timeout =
+                    seconds(&mut args, "--upload-timeout", 604_800, "1 to 604800")?;
+            }
             // tokio's semaphore panics above `MAX_PERMITS`.
             Some("--max-connections") => {
                 config.max_connections = value(
@@ -106,8 +117,18 @@ fn timeout(
     args: &mut impl Iterator<Item = OsString>,
     option: &'static str,
 ) -> Result<Duration, UsageError> {
-    value(args, option, "1 to 3600", |seconds: u64| {
-        (1..=3600)
+    seconds(args, option, 3600, "1 to 3600")
+}
+
+/// From 1 to `max` seconds, which `expected` says in words.
+fn seconds(
+    args: &mut impl Iterator<Item = OsString>,
+    option: &'static str,
+    max: u64,
+    expected: &'static str,
+) -> Result<Duration, UsageError> {
+    value(args, option, expected, |seconds: u64| {
+        (1..=max)
             .contains(&seconds)
             .then_some(Duration::from_secs(seconds))
     })
@@ -185,6 +206,8 @@ mod tests {
             "3600",
             "--body-timeout",
             "1",
+            "--upload-timeout",
+            "604800",
             "--max-connections",
             "1",
         ];
@@ -193,6 +216,7 @@ mod tests {
             listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
             header_timeout: Duration::from_secs(3600),
             body_timeout: Duration::from_secs(1),
+            upload_timeout: Duration::from_hours(168),
             max_connections: 1,
         };
         assert_eq!(parse_args(&args), Ok(Command::Run(expected)));
@@ -206,6 +230,8 @@ mod tests {
             ["--header-timeout", "0"],
             ["--header-timeout", "3601"],
             ["--body-timeout", "0"],
+            ["--upload-timeout", "0"],
+            ["--upload-timeout", "604801"],
             ["--max-connections", "0"],
         ] {
             let result = parse_args(&args);

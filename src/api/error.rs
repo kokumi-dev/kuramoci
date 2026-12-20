@@ -16,6 +16,8 @@ pub enum Error {
     BlobUnknown,
     UploadUnknown,
     UploadInvalid,
+    SizeInvalid,
+    OutOfOrder,
     MethodNotAllowed(&'static str),
     RequestTimeout,
     Internal,
@@ -63,6 +65,17 @@ impl Error {
                 StatusCode::BAD_REQUEST,
                 "BLOB_UPLOAD_INVALID",
                 "blob upload invalid",
+            ),
+            Self::SizeInvalid => (
+                StatusCode::BAD_REQUEST,
+                "SIZE_INVALID",
+                "provided length did not match content length",
+            ),
+            // "Pushing a blob in chunks" asks for 416.
+            Self::OutOfOrder => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "BLOB_UPLOAD_INVALID",
+                "chunk out of order",
             ),
             Self::MethodNotAllowed(_) => (
                 StatusCode::METHOD_NOT_ALLOWED,

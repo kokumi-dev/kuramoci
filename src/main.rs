@@ -46,7 +46,9 @@ fn run(config: &Config) -> Result<ExitCode, Box<dyn Error>> {
         .enable_all()
         .build()?;
     let exit = runtime.block_on(async {
-        let api = Api::new(data_dir.store(), config.body_timeout);
+        let store = data_dir.store();
+        tokio::spawn(store.clone().expire_uploads(config.upload_timeout));
+        let api = Api::new(store, config.body_timeout);
         let server = Server::bind(config, api).await?;
         // Before the address is printed: whoever reads it may send a signal.
         let mut signals = Signals::install()?;
