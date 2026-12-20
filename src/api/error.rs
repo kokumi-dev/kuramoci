@@ -1,22 +1,29 @@
-use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue};
+use hyper::header::{ALLOW, CONNECTION, CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 
-use super::{Body, full};
+use super::{Body, empty, full};
 
-/// Answered with the JSON body of "Error Codes".
+/// Answered with the JSON body of "Error Codes", or without a body where no
+/// code fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     NameInvalid,
     TagInvalid,
     DigestInvalid,
+    DigestMismatch,
+    DigestUnsupported,
     NameUnknown,
+    BlobUnknown,
     UploadUnknown,
+    UploadInvalid,
     MethodNotAllowed(&'static str),
+    RequestTimeout,
+    Internal,
 }
 
 impl Error {
-    fn parts(self) -> (StatusCode, &'static str, &'static str) {
-        match self {
+    fn parts(self) -> (StatusCode, Option<(&'static str, &'static str)>) {
+        let (status, code, message) = match self {
             Self::NameInvalid => (
                 StatusCode::BAD_REQUEST,
                 "NAME_INVALID",
@@ -26,10 +33,25 @@ impl Error {
             Self::TagInvalid => (StatusCode::BAD_REQUEST, "MANIFEST_INVALID", "invalid tag"),
             // "Listing Referrers" asks for 400 for a digest with an invalid syntax.
             Self::DigestInvalid => (StatusCode::BAD_REQUEST, "DIGEST_INVALID", "invalid digest"),
+            Self::DigestMismatch => (
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "provided digest did not match uploaded content",
+            ),
+            Self::DigestUnsupported => (
+                StatusCode::BAD_REQUEST,
+                "UNSUPPORTED",
+                "unsupported digest algorithm",
+            ),
             Self::NameUnknown => (
                 StatusCode::NOT_FOUND,
                 "NAME_UNKNOWN",
                 "repository name not known to registry",
+            ),
+            Self::BlobUnknown => (
+                StatusCode::NOT_FOUND,
+                "BLOB_UNKNOWN",
+                "blob unknown to registry",
             ),
             // No upload can have an id that is not valid.
             Self::UploadUnknown => (
@@ -37,16 +59,35 @@ impl Error {
                 "BLOB_UPLOAD_UNKNOWN",
                 "blob upload unknown to registry",
             ),
+            Self::UploadInvalid => (
+                StatusCode::BAD_REQUEST,
+                "BLOB_UPLOAD_INVALID",
+                "blob upload invalid",
+            ),
             Self::MethodNotAllowed(_) => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "UNSUPPORTED",
                 "the operation is unsupported",
             ),
-        }
+            Self::RequestTimeout => return (StatusCode::REQUEST_TIMEOUT, None),
+            Self::Internal => return (StatusCode::INTERNAL_SERVER_ERROR, None),
+        };
+        (status, Some((code, message)))
     }
 
     pub fn into_response(self) -> Response<Body> {
-        let (status, code, message) = self.parts();
+        let (status, code_and_message) = self.parts();
+        let Some((code, message)) = code_and_message else {
+            let mut response = empty(status);
+            // The client stopped sending its request, so the connection cannot
+            // carry another one (RFC 9110, section 15.5.9).
+            if self == Self::RequestTimeout {
+                response
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+            return response;
+        };
         // Neither the code nor the message needs escaping.
         let body = format!(r#"{{"errors":[{{"code":"{code}","message":"{message}"}}]}}"#);
         let mut response = Response::new(full(body));

@@ -222,6 +222,30 @@ fn cuts_uploads_and_offsets_back_to_the_shorter_length() {
     assert_eq!(offsets, expected);
 }
 
+/// A crash or a failed commit after a session's file became a blob leaves the
+/// session's row without a file.
+#[test]
+fn deletes_the_sessions_whose_file_is_gone() {
+    let data = Data::new();
+    data.restart();
+    data.database()
+        .execute(
+            "INSERT INTO uploads (id, repository) VALUES ('kept', 'a'), ('gone', 'a')",
+            [],
+        )
+        .expect("insert rows");
+    data.write("uploads/kept");
+
+    data.restart();
+
+    let sessions: Vec<String> = data
+        .database()
+        .prepare("SELECT id FROM uploads")
+        .and_then(|mut select| select.query_map([], |row| row.get(0))?.collect())
+        .expect("read the sessions");
+    assert_eq!(sessions, ["kept"]);
+}
+
 /// A symbolic link could lead the clean-up out of the data directory.
 #[test]
 fn keeps_what_is_not_a_regular_file() {

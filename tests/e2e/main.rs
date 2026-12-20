@@ -2,6 +2,7 @@
 //! uses it over HTTP, as a client would.
 
 mod api;
+mod blobs;
 mod cli;
 // Reads the memory and socket queues of `kuramoci` from /proc.
 #[cfg(target_os = "linux")]

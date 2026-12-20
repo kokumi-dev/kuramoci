@@ -18,6 +18,7 @@ fn help_lists_the_options() {
         "--data-dir",
         "--listen",
         "--header-timeout",
+        "--body-timeout",
         "--max-connections",
     ] {
         assert!(stdout.contains(option), "{option} missing in {stdout}");

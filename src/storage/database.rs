@@ -1,14 +1,92 @@
 //! `kuramoci.db`, ADR 1, points 1 and 5.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use super::Error;
+use super::{Error, blocking, unpoisoned};
 
 /// Kept in `PRAGMA user_version`. May still change until the first release,
 /// after that a change needs a migration.
 const SCHEMA_VERSION: i64 = 1;
+
+/// Each has a page cache of its own. Not measured yet: reads look rows up by
+/// key, so a few connections should serve many requests.
+const READERS: usize = 4;
+
+/// How handlers query the database.
+///
+/// A SQLite call blocks its thread, so each one runs on tokio's blocking
+/// threads, not on a worker that serves connections. Writes take turns on one
+/// connection behind an async mutex: SQLite runs one write transaction at a
+/// time anyway, and a writer waiting for the mutex holds no thread, where
+/// SQLite's busy handler would sleep and retry on one. Reads have connections
+/// of their own, so that in WAL mode they wait neither for writes nor for the
+/// fsync of a commit (ADR 2, point 5). Callers pass a closure that runs on
+/// the connection, and keep network I/O out of it (ADR 1, point 1).
+#[derive(Debug)]
+pub struct Database {
+    path: PathBuf,
+    writer: Arc<AsyncMutex<Connection>>,
+    idle_readers: Arc<Mutex<Vec<Connection>>>,
+    readers: Arc<Semaphore>,
+}
+
+impl Database {
+    pub fn new(path: PathBuf, writer: Connection) -> Self {
+        Self {
+            path,
+            writer: Arc::new(AsyncMutex::new(writer)),
+            idle_readers: Arc::default(),
+            readers: Arc::new(Semaphore::new(READERS)),
+        }
+    }
+
+    pub async fn read<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, Error> {
+        // The semaphore is never closed.
+        let permit = Arc::clone(&self.readers)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Interrupted)?;
+        let path = self.path.clone();
+        let idle = Arc::clone(&self.idle_readers);
+        let result = blocking(move || {
+            let popped = unpoisoned(&idle).pop();
+            let mut connection = match popped {
+                Some(connection) => connection,
+                None => open_reader(&path)?,
+            };
+            let result = query(&mut connection);
+            unpoisoned(&idle).push(connection);
+            drop(permit);
+            result
+        })
+        .await?;
+        result.map_err(Error::database(&self.path))
+    }
+
+    pub async fn write<T: Send + 'static>(
+        &self,
+        transaction: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut connection = Arc::clone(&self.writer).lock_owned().await;
+        blocking(move || transaction(&mut connection))
+            .await?
+            .map_err(Error::database(&self.path))
+    }
+}
+
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(path)?;
+    configure(&connection)?;
+    connection.pragma_update(None, "query_only", true)?;
+    Ok(connection)
+}
 
 pub fn open(path: &Path) -> Result<Connection, Error> {
     let mut connection = Connection::open(path).map_err(Error::database(path))?;

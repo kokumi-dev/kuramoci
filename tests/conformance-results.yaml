@@ -1,15 +1,15 @@
 apis:
-  Blob anonymous mount: FAIL
+  Blob anonymous mount: Skip
   Blob chunked: FAIL
-  Blob delete: Pass
-  Blob delete atomic: Pass
-  Blob get: FAIL
-  Blob get range: FAIL
-  Blob head: FAIL
-  Blob mount: FAIL
-  Blob post only: FAIL
-  Blob post put: FAIL
-  Blob push: Disabled
+  Blob delete: Skip
+  Blob delete atomic: Skip
+  Blob get: Pass
+  Blob get range: Pass
+  Blob head: Pass
+  Blob mount: Pass
+  Blob post only: Pass
+  Blob post put: Pass
+  Blob push: Pass
   Blob streaming: FAIL
   Blob upload cancel: Disabled
   Manifest delete: Pass
@@ -42,7 +42,7 @@ data:
   Image with Large Manifest: FAIL
   Index: FAIL
   Index with Subject: FAIL
-  Invalid Manifest Digest: FAIL
+  Invalid Manifest Digest: Pass
   Missing Subject: FAIL
   Nested Index: FAIL
   No Layers: FAIL

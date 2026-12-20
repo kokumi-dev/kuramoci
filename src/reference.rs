@@ -1,6 +1,8 @@
 //! Names and tags from "Pulling manifests" of the Distribution Spec, digests
 //! from "Digests" of the Image Spec. A value always matches its grammar.
 
+use std::fmt::{self, Write};
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name(String);
 
@@ -14,6 +16,10 @@ impl Name {
             })
         });
         valid.then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -56,6 +62,23 @@ impl Digest {
         };
         valid.then(|| Self(text.to_owned()))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn algorithm(&self) -> &str {
+        self.split().0
+    }
+
+    pub fn encoded(&self) -> &str {
+        self.split().1
+    }
+
+    fn split(&self) -> (&str, &str) {
+        // Every digest contains `:`.
+        self.0.split_once(':').unwrap_or((&self.0, ""))
+    }
 }
 
 /// The id of an upload session. It comes from the client's URL and names a
@@ -72,6 +95,44 @@ impl UploadId {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
         valid.then(|| Self(text.to_owned()))
+    }
+
+    /// As a version 4 UUID. "POST then PUT" accepts any version; random bits
+    /// only neither show when the upload started nor depend on the wall clock.
+    pub fn from_random(mut bytes: [u8; 16]) -> Self {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex = to_hex(&bytes);
+        Self(format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        ))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for UploadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -94,6 +155,17 @@ fn is_joined(text: &str, is_separator: impl Fn(&str) -> bool) -> bool {
 
 fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// In lower case, as "Registered algorithms" asks for.
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut hex, byte| {
+            // Writing to a `String` cannot fail.
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 #[cfg(test)]
@@ -129,6 +201,18 @@ mod tests {
         }
         for invalid in ["", ".", "..", "a.b", "a/b", "a b", "é", &"a".repeat(65)] {
             assert!(UploadId::parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn random_upload_ids_are_version_4_uuids() {
+        for (bytes, uuid) in [
+            ([0; 16], "00000000-0000-4000-8000-000000000000"),
+            ([0xff; 16], "ffffffff-ffff-4fff-bfff-ffffffffffff"),
+        ] {
+            let id = UploadId::from_random(bytes);
+            assert_eq!(id.as_str(), uuid);
+            assert_eq!(UploadId::parse(uuid), Some(id));
         }
     }
 

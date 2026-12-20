@@ -176,3 +176,8 @@ pub fn read_until_closed(stream: &mut TcpStream) -> Vec<u8> {
         .expect("connection closed by kuramoci");
     received
 }
+
+/// The body of an error response, "Error Codes".
+pub fn error(code: &str, message: &str) -> String {
+    format!(r#"{{"errors":[{{"code":"{code}","message":"{message}"}}]}}"#)
+}
