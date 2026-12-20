@@ -11,25 +11,65 @@ use crate::reference::{Digest, Name, UploadId};
 use crate::storage::{BlobWriter, Chunk};
 
 /// "Pushing a blob monolithically", "Pushing a blob in chunks" and
-/// "Mounting a blob from another repository". Without a digest, and so with
-/// `mount`, it starts a session.
+/// "Mounting a blob from another repository". With `mount`, the request is a
+/// mount, and neither a `digest` nor the body is used. Without either, it
+/// starts a session.
 pub async fn start(
     api: &Api,
     name: &Name,
     request: Request<Incoming>,
 ) -> Result<Response<Body>, Error> {
-    let Some(digest) = query::get(request.uri().query(), "digest") else {
-        let id = api.store.start_upload(name).await.map_err(internal)?;
-        let mut response = empty(StatusCode::ACCEPTED);
-        response
-            .headers_mut()
-            .insert(LOCATION, session_location(name, &id)?);
-        return Ok(response);
+    let query = request.uri().query();
+    if let Some(digest) = query::get(query, "mount") {
+        return mount(api, name, &digest, query::get(query, "from").as_deref()).await;
+    }
+    let Some(digest) = query::get(query, "digest") else {
+        return start_session(api, name).await;
     };
     let digest = Digest::parse(&digest).ok_or(Error::DigestInvalid)?;
     let writer = api.store.upload(name, &digest).await.map_err(push_error)?;
     push(writer, request.into_body(), api.body_timeout).await?;
     created(name, &digest)
+}
+
+/// A blob that cannot be mounted gets a session and 202, as "Mounting a blob
+/// from another repository" recommends. That answer suits a `digest` sent
+/// along too: "Pushing a blob monolithically" lets a registry answer a single
+/// POST with a session.
+///
+/// The spec lets a registry look for the blob in any repository when `from`
+/// is missing. Kuramoci does not: once there is authentication, that would
+/// give a client blobs of repositories it may not read.
+async fn mount(
+    api: &Api,
+    name: &Name,
+    digest: &str,
+    from: Option<&str>,
+) -> Result<Response<Body>, Error> {
+    let digest = Digest::parse(digest).ok_or(Error::DigestInvalid)?;
+    let from = from
+        .map(|from| Name::parse(from).ok_or(Error::NameInvalid))
+        .transpose()?;
+    if let Some(from) = from
+        && api
+            .store
+            .mount_blob(name, &digest, &from)
+            .await
+            .map_err(internal)?
+    {
+        return created(name, &digest);
+    }
+    start_session(api, name).await
+}
+
+/// "POST then PUT", and what a mount that fails answers.
+async fn start_session(api: &Api, name: &Name) -> Result<Response<Body>, Error> {
+    let id = api.store.start_upload(name).await.map_err(internal)?;
+    let mut response = empty(StatusCode::ACCEPTED);
+    response
+        .headers_mut()
+        .insert(LOCATION, session_location(name, &id)?);
+    Ok(response)
 }
 
 /// "Pushing a blob in chunks": the offset to resume from.

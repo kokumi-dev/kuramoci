@@ -27,7 +27,7 @@ pub use manifests::{ManifestWriter, StoredManifest};
 pub use uploads::Chunk;
 use uploads::LastUse;
 
-use crate::reference::{Digest, UploadId};
+use crate::reference::{Digest, Name, UploadId};
 
 const DATABASE: &str = "kuramoci.db";
 const LOCK: &str = "lock";
@@ -217,6 +217,17 @@ pub(super) async fn discard(path: PathBuf) {
     if let Err(err) = result {
         crate::report(&err.to_string());
     }
+}
+
+/// The first push or mount to a repository creates it, as one that takes
+/// pushes. One that exists keeps its kind.
+fn create_repository(connection: &Connection, name: &Name) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO repositories (name, kind) VALUES (?1, 'pushed')
+         ON CONFLICT (name) DO NOTHING",
+        [name.as_str()],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug)]

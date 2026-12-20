@@ -8,6 +8,7 @@ mod manifests;
 // Reads the memory and socket queues of `kuramoci` from /proc.
 #[cfg(target_os = "linux")]
 mod memory;
+mod mounts;
 mod server;
 mod storage;
 mod support;

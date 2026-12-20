@@ -7,19 +7,17 @@ use std::path::Path;
 use std::thread;
 
 use serde_json::{Map, Value, json};
-use ureq::http::{Request, Response};
+use ureq::http::Response;
 
 use crate::support::{
-    Kuramoci, LARGEST_MANIFEST, NAME, TIMEOUT, agent, database, error, header, push_blob, read,
-    read_status_line, send, send_part, sha256, sha512, uploads, wait_until,
+    CONFIG, Kuramoci, LARGEST_MANIFEST, LAYER, NAME, OCI_MANIFEST, TIMEOUT, assert_blob_unknown,
+    database, descriptor, error, header, push_blob, push_image, put, read_status_line,
+    repositories, send, send_part, sha256, sha512, uploads, wait_until,
 };
 
-const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
-const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
-const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 
 #[test]
 fn pushes_an_image_by_tag_and_pulls_it_by_tag_and_digest() {
@@ -510,22 +508,6 @@ fn keeps_manifests_and_tags_across_a_restart() {
     }
 }
 
-/// Pushes a config and a layer that `seed` tells apart, and returns an image
-/// manifest of `media_type` that references them.
-fn push_image(kuramoci: &Kuramoci, repository: &str, media_type: &str, seed: &str) -> Vec<u8> {
-    let config = format!(r#"{{"seed":"{seed}"}}"#).into_bytes();
-    let layer = format!("layer {seed}").into_bytes();
-    push_blob(kuramoci, repository, &config);
-    push_blob(kuramoci, repository, &layer);
-    serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": media_type,
-        "config": descriptor(CONFIG, &config),
-        "layers": [descriptor(LAYER, &layer)],
-    }))
-    .expect("serialize the manifest")
-}
-
 fn index(media_type: &str, manifests: &[(&str, &[u8])]) -> Vec<u8> {
     let manifests: Vec<Value> = manifests
         .iter()
@@ -537,14 +519,6 @@ fn index(media_type: &str, manifests: &[(&str, &[u8])]) -> Vec<u8> {
         "manifests": manifests,
     }))
     .expect("serialize the index")
-}
-
-fn descriptor(media_type: &str, content: &[u8]) -> Value {
-    json!({
-        "mediaType": media_type,
-        "digest": sha256(content),
-        "size": content.len(),
-    })
 }
 
 fn changed(manifest: &[u8], change: impl FnOnce(&mut Map<String, Value>)) -> Vec<u8> {
@@ -566,36 +540,11 @@ fn padded(manifest: &[u8], len: usize) -> Vec<u8> {
     padded
 }
 
-fn put(
-    kuramoci: &Kuramoci,
-    repository: &str,
-    reference: &str,
-    content_type: Option<&str>,
-    manifest: &[u8],
-) -> Response<Vec<u8>> {
-    let path = format!("/v2/{repository}/manifests/{reference}");
-    let mut request = Request::builder().method("PUT").uri(kuramoci.url(&path));
-    if let Some(content_type) = content_type {
-        request = request.header("content-type", content_type);
-    }
-    let request = request.body(manifest).expect("build the request");
-    read(agent().run(request).expect(&path))
-}
-
 fn assert_created(put: &Response<Vec<u8>>, repository: &str, digest: &str) {
     assert_eq!(put.status(), 201, "{}", String::from_utf8_lossy(put.body()));
     let location = format!("/v2/{repository}/manifests/{digest}");
     assert_eq!(header(put, "location"), location);
     assert_eq!(header(put, "docker-content-digest"), digest);
-}
-
-fn assert_blob_unknown(put: &Response<Vec<u8>>) {
-    assert_eq!(put.status(), 400);
-    let blob_unknown = error(
-        "MANIFEST_BLOB_UNKNOWN",
-        "manifest references a manifest or blob unknown to registry",
-    );
-    assert_eq!(put.body(), blob_unknown.as_bytes());
 }
 
 /// With GET and HEAD.
@@ -623,18 +572,6 @@ fn assert_pulls(
         };
         assert_eq!(digest, expected, "{method} {path}");
     }
-}
-
-fn repositories(data_dir: &Path) -> Vec<String> {
-    let database = database(data_dir);
-    let mut select = database
-        .prepare("SELECT name FROM repositories ORDER BY name")
-        .expect("prepare a query");
-    select
-        .query_map([], |row| row.get(0))
-        .expect("query the repositories")
-        .collect::<Result<_, _>>()
-        .expect("read the repositories")
 }
 
 /// The kind and digest of each reference of a manifest.

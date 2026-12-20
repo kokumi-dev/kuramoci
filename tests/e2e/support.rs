@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256, Sha512};
 use tempfile::TempDir;
 use ureq::http::{Request, Response};
@@ -220,6 +221,59 @@ pub fn push_blob(kuramoci: &Kuramoci, repository: &str, content: &[u8]) -> Strin
     digest
 }
 
+pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+pub const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
+
+/// Pushes a config and a layer that `seed` tells apart, and returns an image
+/// manifest of `media_type` that references them.
+pub fn push_image(kuramoci: &Kuramoci, repository: &str, media_type: &str, seed: &str) -> Vec<u8> {
+    let config = format!(r#"{{"seed":"{seed}"}}"#).into_bytes();
+    let layer = format!("layer {seed}").into_bytes();
+    push_blob(kuramoci, repository, &config);
+    push_blob(kuramoci, repository, &layer);
+    serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": media_type,
+        "config": descriptor(CONFIG, &config),
+        "layers": [descriptor(LAYER, &layer)],
+    }))
+    .expect("serialize the manifest")
+}
+
+pub fn descriptor(media_type: &str, content: &[u8]) -> Value {
+    json!({
+        "mediaType": media_type,
+        "digest": sha256(content),
+        "size": content.len(),
+    })
+}
+
+pub fn put(
+    kuramoci: &Kuramoci,
+    repository: &str,
+    reference: &str,
+    content_type: Option<&str>,
+    manifest: &[u8],
+) -> Response<Vec<u8>> {
+    let path = format!("/v2/{repository}/manifests/{reference}");
+    let mut request = Request::builder().method("PUT").uri(kuramoci.url(&path));
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    let request = request.body(manifest).expect("build the request");
+    read(agent().run(request).expect(&path))
+}
+
+pub fn assert_blob_unknown(put: &Response<Vec<u8>>) {
+    assert_eq!(put.status(), 400);
+    let blob_unknown = error(
+        "MANIFEST_BLOB_UNKNOWN",
+        "manifest references a manifest or blob unknown to registry",
+    );
+    assert_eq!(put.body(), blob_unknown.as_bytes());
+}
+
 pub fn send_body(kuramoci: &Kuramoci, method: &str, path: &str, body: &[u8]) -> Response<Vec<u8>> {
     let request = Request::builder()
         .method(method)
@@ -260,6 +314,19 @@ pub fn header<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
 
 pub fn database(data_dir: &Path) -> Connection {
     Connection::open(data_dir.join("kuramoci.db")).expect("open the database")
+}
+
+/// The names of the repositories, in order.
+pub fn repositories(data_dir: &Path) -> Vec<String> {
+    let database = database(data_dir);
+    let mut select = database
+        .prepare("SELECT name FROM repositories ORDER BY name")
+        .expect("prepare a query");
+    select
+        .query_map([], |row| row.get(0))
+        .expect("query the repositories")
+        .collect::<Result<_, _>>()
+        .expect("read the repositories")
 }
 
 pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
