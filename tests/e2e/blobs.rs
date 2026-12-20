@@ -1,7 +1,6 @@
 //! "Pushing a blob monolithically", "Pulling blobs" and "Checking if content
 //! exists in the registry".
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::net::TcpStream;
@@ -9,14 +8,13 @@ use std::path::Path;
 use std::thread;
 
 use rusqlite::Connection;
-use sha2::{Digest as _, Sha256, Sha512};
 use ureq::http::{Request, Response};
 
-use crate::support::{Kuramoci, agent, error, read_status_line, read_until_closed};
+use crate::support::{
+    Kuramoci, NAME, agent, content, error, header, read, read_status_line, read_until_closed, send,
+    sha256, sha512, start_upload,
+};
 
-/// A name that contains every word that follows a name in a path, so that
-/// only a path read from its end finds the endpoint.
-const NAME: &str = "a/blobs/uploads/manifests/tags/list/referrers";
 const EMPTY: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 #[test]
@@ -439,32 +437,6 @@ fn push(kuramoci: &Kuramoci, repository: &str, content: &[u8]) -> String {
     digest
 }
 
-/// Returns the location of the session.
-fn start_upload(kuramoci: &Kuramoci, repository: &str) -> String {
-    let post = send(
-        kuramoci,
-        "POST",
-        &format!("/v2/{repository}/blobs/uploads/"),
-        &[],
-    );
-    assert_eq!(post.status(), 202);
-    header(&post, "location").to_owned()
-}
-
-fn send(
-    kuramoci: &Kuramoci,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-) -> Response<Vec<u8>> {
-    let mut request = Request::builder().method(method).uri(kuramoci.url(path));
-    for &(name, value) in headers {
-        request = request.header(name, value);
-    }
-    let request = request.body(()).expect("build the request");
-    read(agent().run(request).expect(path))
-}
-
 fn send_body(kuramoci: &Kuramoci, method: &str, path: &str, body: &[u8]) -> Response<Vec<u8>> {
     let request = Request::builder()
         .method(method)
@@ -484,20 +456,6 @@ fn send_part(kuramoci: &Kuramoci, method: &str, path: &str) -> TcpStream {
     )
     .expect("send part of a request");
     stream
-}
-
-fn read(response: Response<ureq::Body>) -> Response<Vec<u8>> {
-    let (parts, mut body) = response.into_parts();
-    let body = body.read_to_vec().expect("read the body");
-    Response::from_parts(parts, body)
-}
-
-/// Empty if the header is missing.
-fn header<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
-    response
-        .headers()
-        .get(name)
-        .map_or("", |value| value.to_str().expect("a visible ASCII value"))
 }
 
 fn uploads(data_dir: &Path) -> usize {
@@ -521,30 +479,4 @@ fn repositories(data_dir: &Path) -> Vec<(String, String)> {
         .expect("query the repositories")
         .collect::<Result<_, _>>()
         .expect("read the repositories")
-}
-
-/// Bytes that do not repeat every few bytes.
-fn content(len: usize) -> Vec<u8> {
-    let mut byte: u8 = 1;
-    (0..len)
-        .map(|_| {
-            byte = byte.wrapping_mul(31).wrapping_add(7);
-            byte
-        })
-        .collect()
-}
-
-fn sha256(content: &[u8]) -> String {
-    format!("sha256:{}", hex(&Sha256::digest(content)))
-}
-
-fn sha512(content: &[u8]) -> String {
-    format!("sha512:{}", hex(&Sha512::digest(content)))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
 }

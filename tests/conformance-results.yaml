@@ -1,6 +1,6 @@
 apis:
   Blob anonymous mount: Skip
-  Blob chunked: FAIL
+  Blob chunked: Pass
   Blob delete: Skip
   Blob delete atomic: Skip
   Blob get: Pass
@@ -10,7 +10,7 @@ apis:
   Blob post only: Pass
   Blob post put: Pass
   Blob push: Pass
-  Blob streaming: FAIL
+  Blob streaming: Pass
   Blob upload cancel: Disabled
   Manifest delete: Pass
   Manifest delete atomic: Pass
@@ -31,8 +31,8 @@ data:
   Artifact without Layers: FAIL
   Artifacts with Subject: FAIL
   Bad Digest Image: FAIL
-  Blobs sha256: FAIL
-  Blobs sha512: FAIL
+  Blobs sha256: Pass
+  Blobs sha512: Pass
   Custom Fields: FAIL
   Data Field: FAIL
   Digest Algorithm sha512: FAIL

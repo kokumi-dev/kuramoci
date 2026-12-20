@@ -82,7 +82,7 @@ fn single(header: &str, size: u64) -> Option<Range> {
 
 /// Saturates, since a position past the end means the end, and a first
 /// position past the end is unsatisfiable either way.
-fn position(digits: &str) -> Option<u64> {
+pub fn position(digits: &str) -> Option<u64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

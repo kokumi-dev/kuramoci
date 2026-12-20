@@ -87,8 +87,8 @@ impl Api {
                 _ => Err(Error::MethodNotAllowed("POST")),
             },
             Route::Upload { name, id } => match *request.method() {
-                Method::GET | Method::HEAD => uploads::status(&name, &id).await,
-                Method::PATCH => uploads::append(&name, &id, request).await,
+                Method::GET | Method::HEAD => uploads::status(self, &name, &id).await,
+                Method::PATCH => uploads::append(self, &name, &id, request).await,
                 Method::PUT => uploads::finish(self, &name, &id, request).await,
                 _ => Err(Error::MethodNotAllowed("GET, HEAD, PATCH, PUT")),
             },

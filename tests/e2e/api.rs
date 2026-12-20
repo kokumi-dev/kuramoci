@@ -44,7 +44,6 @@ fn valid_requests_answer_name_unknown() {
     let requests = [
         ("GET", format!("/v2/{NAME}/manifests/latest")),
         ("HEAD", format!("/v2/{NAME}/manifests/{DIGEST}")),
-        ("PATCH", format!("/v2/{NAME}/blobs/uploads/1")),
         ("PUT", format!("/v2/{NAME}/manifests/latest")),
         ("GET", format!("/v2/{NAME}/tags/list")),
         ("GET", format!("/v2/{NAME}/tags/list?n=1&last=a")),
@@ -54,7 +53,6 @@ fn valid_requests_answer_name_unknown() {
             "GET",
             format!("/v2/{NAME}/referrers/{DIGEST}?artifactType=a%2Fb"),
         ),
-        ("GET", format!("/v2/{NAME}/blobs/uploads/1")),
     ];
     let name_unknown = error("NAME_UNKNOWN", "repository name not known to registry");
     for (method, path) in requests {

@@ -34,6 +34,18 @@ impl<K: Eq + Hash + Clone> Locks<K> {
             mutex: Some(guard),
         }
     }
+
+    /// `None` if the key is locked.
+    pub fn try_lock(&self, key: K) -> Option<Guard<K>> {
+        let mutex = Arc::clone(unpoisoned(&self.held).entry(key.clone()).or_default());
+        let guard = Guard {
+            held: Arc::clone(&self.held),
+            key,
+            mutex: mutex.try_lock_owned().ok(),
+        };
+        // Dropped without the mutex, it removes the entry if nobody holds it.
+        guard.mutex.is_some().then_some(guard)
+    }
 }
 
 /// Removes the key's entry when nobody else holds or waits for it, so that the
@@ -84,6 +96,20 @@ mod tests {
                 .await
                 .expect("a free"),
         );
+        assert!(unpoisoned(&locks.held).is_empty());
+    }
+
+    #[tokio::test]
+    async fn try_lock_fails_while_the_key_is_held() {
+        let locks = Locks::default();
+        let a = locks.lock("a").await;
+        assert!(locks.try_lock("a").is_none());
+        assert!(locks.try_lock("b").is_some());
+        drop(a);
+        assert!(unpoisoned(&locks.held).is_empty());
+        let a = locks.try_lock("a");
+        assert!(a.is_some());
+        drop(a);
         assert!(unpoisoned(&locks.held).is_empty());
     }
 }
