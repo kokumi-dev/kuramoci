@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::blobs::Hasher;
 use super::uploads::Batched;
-use super::{Error, PushError, Store, blocking, discard};
+use super::{Error, PushError, Store, blocking, create_repository, discard};
 use crate::manifest::{Manifest, MediaType, Target};
 use crate::reference::{Digest, Name, Reference, Tag, UploadId};
 
@@ -236,11 +236,7 @@ fn store(
     content: &[u8],
 ) -> rusqlite::Result<Result<(), PushError>> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute(
-        "INSERT INTO repositories (name, kind) VALUES (?1, 'pushed')
-         ON CONFLICT (name) DO NOTHING",
-        [name.as_str()],
-    )?;
+    create_repository(&transaction, name)?;
     let repository: i64 = transaction.query_row(
         "SELECT id FROM repositories WHERE name = ?1",
         [name.as_str()],

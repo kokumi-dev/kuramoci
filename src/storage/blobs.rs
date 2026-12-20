@@ -1,5 +1,5 @@
-//! Blob files: how they are read, and how an upload is published as one.
-//! ADR 1, points 2 and 3.
+//! Blob files: how they are read, how an upload is published as one, and how
+//! a repository mounts one. ADR 1, points 2 and 3.
 
 use std::convert::identity;
 use std::fs::{self, File};
@@ -11,7 +11,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest as _, Sha256, Sha512};
 
 use super::uploads::{Batched, Chunk, SessionLock, cut_back};
-use super::{BLOBS, Error, PushError, Store, blocking, create_dir, discard, sync_dir};
+use super::{
+    BLOBS, Error, PushError, Store, blocking, create_dir, create_repository, discard, sync_dir,
+};
 use crate::reference::{Digest, Name, UploadId, to_hex};
 
 impl Store {
@@ -45,6 +47,53 @@ impl Store {
         found
             .map(|(file, size)| Ok((file.map_err(Error::io("open", &path))?, size)))
             .transpose()
+    }
+
+    /// "Mounting a blob from another repository". Returns whether the blob is
+    /// mounted. If it is not, nothing changes, and `name` is not created.
+    ///
+    /// The row is inserted only if `from` still holds the blob, in the same
+    /// statement (ADR 1, point 2). A file outlives the rows that name it
+    /// (point 3), so the new row names a file that exists.
+    ///
+    /// Damage is a property of the file, which every repository that holds
+    /// the blob shares (point 2). A damaged mark on any row of the digest
+    /// makes the file suspect, so the blob is not mounted, and the client
+    /// uploads it again, which clears every mark (point 3).
+    pub async fn mount_blob(
+        &self,
+        name: &Name,
+        digest: &Digest,
+        from: &Name,
+    ) -> Result<bool, Error> {
+        let (name, digest, from) = (name.clone(), digest.clone(), from.clone());
+        self.0
+            .database
+            .write(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                create_repository(&transaction, &name)?;
+                transaction.execute(
+                    "INSERT INTO blobs (repository_id, digest, size)
+                     SELECT target.id, blobs.digest, blobs.size FROM blobs
+                     JOIN repositories AS source ON source.id = blobs.repository_id
+                     JOIN repositories AS target ON target.name = ?1
+                     WHERE source.name = ?3 AND blobs.digest = ?2
+                     ON CONFLICT DO NOTHING",
+                    (name.as_str(), digest.as_str(), from.as_str()),
+                )?;
+                // The statement also inserts nothing when `name` holds the
+                // blob already, so its row count cannot tell.
+                let mounted = size(&transaction, &from, &digest)?.is_some()
+                    && !is_damaged(&transaction, &digest)?;
+                if mounted {
+                    transaction.commit()?;
+                } else {
+                    transaction.rollback()?;
+                }
+                Ok(mounted)
+            })
+            .await
     }
 
     /// "Single POST": no row names the upload file.
@@ -174,6 +223,15 @@ fn size(connection: &Connection, name: &Name, digest: &Digest) -> rusqlite::Resu
             |row| row.get(0),
         )
         .optional()
+}
+
+/// Whether any repository's row of the digest is marked damaged.
+fn is_damaged(connection: &Connection, digest: &Digest) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM blobs WHERE digest = ?1 AND damaged)",
+        [digest.as_str()],
+        |row| row.get(0),
+    )
 }
 
 #[derive(Debug)]
@@ -333,11 +391,7 @@ impl BlobWriter {
             .write(move |connection| {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                transaction.execute(
-                    "INSERT INTO repositories (name, kind) VALUES (?1, 'pushed')
-                     ON CONFLICT (name) DO NOTHING",
-                    [name.as_str()],
-                )?;
+                create_repository(&transaction, &name)?;
                 transaction.execute(
                     "INSERT INTO blobs (repository_id, digest, size)
                      SELECT id, ?2, ?3 FROM repositories WHERE name = ?1
