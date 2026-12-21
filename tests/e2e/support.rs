@@ -159,15 +159,20 @@ pub fn send_get_v2(stream: &mut TcpStream) {
         .expect("send GET /v2/");
 }
 
-/// Reads the head of a response without a body and returns its status line.
-pub fn read_status_line(stream: &mut TcpStream) -> io::Result<String> {
+/// Reads the head of a response, and nothing of its body.
+pub fn read_head(stream: &mut TcpStream) -> io::Result<String> {
     let mut head = Vec::new();
     let mut byte = [0];
     while !head.ends_with(b"\r\n\r\n") {
         stream.read_exact(&mut byte)?;
         head.push(byte[0]);
     }
-    let head = String::from_utf8_lossy(&head);
+    Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// Reads the head of a response and returns its status line.
+pub fn read_status_line(stream: &mut TcpStream) -> io::Result<String> {
+    let head = read_head(stream)?;
     Ok(head.lines().next().unwrap_or_default().to_owned())
 }
 
@@ -265,6 +270,22 @@ pub fn put(
     }
     let request = request.body(manifest).expect("build the request");
     read(agent().run(request).expect(&path))
+}
+
+/// "Mounting a blob from another repository", as the conformance suite sends
+/// it: `from` first, and `/` and `:` percent-encoded.
+pub fn mount(
+    kuramoci: &Kuramoci,
+    name: &str,
+    digest: &str,
+    from: Option<&str>,
+) -> Response<Vec<u8>> {
+    let from = from.map_or_else(String::new, |from| {
+        format!("from={}&", from.replace('/', "%2F"))
+    });
+    let digest = digest.replace(':', "%3A");
+    let path = format!("/v2/{name}/blobs/uploads/?{from}mount={digest}");
+    send(kuramoci, "POST", &path, &[])
 }
 
 pub fn assert_blob_unknown(put: &Response<Vec<u8>>) {

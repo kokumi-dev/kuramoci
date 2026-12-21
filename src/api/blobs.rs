@@ -1,8 +1,3 @@
-use std::fs::File;
-use std::io;
-use std::os::unix::fs::FileExt;
-use std::sync::Arc;
-
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue,
@@ -13,24 +8,31 @@ use super::body::SizedBody;
 use super::range::Range;
 use super::{Api, Body, Error, empty, full, header_value, internal};
 use crate::reference::{Digest, Name};
+use crate::storage::BlobReader;
 
 pub const DOCKER_CONTENT_DIGEST: HeaderName = HeaderName::from_static("docker-content-digest");
 
-/// "Pulling blobs" and "Checking if content exists in the registry".
+/// "Pulling blobs" and "Checking if content exists in the registry". A blob
+/// whose file is missing, or not as long as its row records, counts as absent
+/// (ADR 1, point 3). Only a GET of the whole blob checks the content against
+/// the digest, also one whose `Range` covers the whole blob. So a HEAD answers
+/// 200 for a blob whose content does not match until such a GET finds it, and
+/// a smaller part that a `Range` request asks for is served unchecked.
 pub async fn get(
     api: &Api,
     name: &Name,
     digest: &Digest,
     request: &Request<Incoming>,
 ) -> Result<Response<Body>, Error> {
-    let store = &api.store;
+    let stored = api
+        .store
+        .open_blob(name, digest)
+        .await
+        .map_err(internal)?
+        .ok_or(Error::BlobUnknown)?;
+    let size = stored.size();
     // RFC 9110 defines `Range` for GET only.
     if request.method() == Method::HEAD {
-        let size = store
-            .blob_size(name, digest)
-            .await
-            .map_err(internal)?
-            .ok_or(Error::BlobUnknown)?;
         let mut response = blob(StatusCode::OK, full(Bytes::new()));
         let headers = response.headers_mut();
         // hyper keeps it on a response to HEAD, whose body is empty.
@@ -38,14 +40,9 @@ pub async fn get(
         headers.insert(DOCKER_CONTENT_DIGEST, header_value(digest)?);
         return Ok(response);
     }
-    let (file, size) = store
-        .open_blob(name, digest)
-        .await
-        .map_err(internal)?
-        .ok_or(Error::BlobUnknown)?;
     Ok(match Range::requested(request.headers(), size) {
         Range::Full => {
-            let mut response = blob(StatusCode::OK, file_body(file, 0, size));
+            let mut response = blob(StatusCode::OK, file_body(stored.checked(), 0, size));
             // Not on a 206: "Pulling blobs" asks that it match the body.
             response
                 .headers_mut()
@@ -53,10 +50,13 @@ pub async fn get(
             response
         }
         Range::Part { first, last } => {
-            let mut response = blob(
-                StatusCode::PARTIAL_CONTENT,
-                file_body(file, first, last - first + 1),
-            );
+            let len = last - first + 1;
+            let reader = if first == 0 && len == size {
+                stored.checked()
+            } else {
+                stored.unchecked()
+            };
+            let mut response = blob(StatusCode::PARTIAL_CONTENT, file_body(reader, first, len));
             let content_range = format!("bytes {first}-{last}/{size}");
             response
                 .headers_mut()
@@ -86,20 +86,15 @@ fn blob(status: StatusCode, body: impl Into<Body>) -> Response<Body> {
     response
 }
 
-/// Reads the file on blocking threads.
-fn file_body(file: File, offset: u64, len: u64) -> SizedBody {
-    let file = Arc::new(file);
+/// A read that fails ends the body before its `Content-Length`, and hyper
+/// closes the connection, so that the client sees a broken transfer: the head
+/// and the parts before the failed read, then the close. What hyper still
+/// holds then is lost. It writes what it holds whenever a read is not ready
+/// when it polls the body, and at the latest once it holds 417,792 bytes, by
+/// default.
+fn file_body(reader: BlobReader, offset: u64, len: u64) -> SizedBody {
     SizedBody::new(offset, len, move |offset, len| {
-        let file = Arc::clone(&file);
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let mut data = vec![0; len];
-                // Fails on a file shorter than its row says.
-                file.read_exact_at(&mut data, offset)?;
-                Ok(Bytes::from(data))
-            })
-            .await
-            .unwrap_or_else(|err| Err(io::Error::other(err)))
-        }
+        let reader = reader.clone();
+        async move { reader.read(offset, len).await }
     })
 }

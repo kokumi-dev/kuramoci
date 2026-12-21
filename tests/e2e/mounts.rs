@@ -3,11 +3,10 @@
 use std::fs;
 
 use serde_json::Value;
-use ureq::http::Response;
 
 use crate::support::{
-    Kuramoci, NAME, OCI_MANIFEST, assert_blob_unknown, content, database, error, header, push_blob,
-    push_image, put, repositories, send, send_body, sha256, uploads,
+    Kuramoci, NAME, OCI_MANIFEST, assert_blob_unknown, content, database, error, header, mount,
+    push_blob, push_image, put, repositories, send, send_body, sha256, uploads,
 };
 
 /// The repositories share the file of the blob (ADR 1, point 2).
@@ -191,15 +190,4 @@ fn refuses_invalid_mount_parameters() {
         assert_eq!(post.body(), body.as_bytes(), "{query}");
     }
     assert_eq!(uploads(data_dir.path()), 0);
-}
-
-/// As the conformance suite sends it: `from` first, and `/` and `:`
-/// percent-encoded.
-fn mount(kuramoci: &Kuramoci, name: &str, digest: &str, from: Option<&str>) -> Response<Vec<u8>> {
-    let from = from.map_or_else(String::new, |from| {
-        format!("from={}&", from.replace('/', "%2F"))
-    });
-    let digest = digest.replace(':', "%3A");
-    let path = format!("/v2/{name}/blobs/uploads/?{from}mount={digest}");
-    send(kuramoci, "POST", &path, &[])
 }
