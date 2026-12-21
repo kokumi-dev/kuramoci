@@ -1,5 +1,6 @@
 //! "Pushing Manifests", "Pulling manifests" and "Checking if content exists in
-//! the registry", with the references a push needs (ADR 1, point 4).
+//! the registry", with the references a push needs (ADR 1, point 4, and
+//! ADR 3).
 
 use std::io::Write as _;
 use std::net::TcpStream;
@@ -252,15 +253,14 @@ fn refuses_another_content_type_before_the_body() {
     assert_eq!(status, "HTTP/1.1 400 Bad Request");
 }
 
-/// The repository must hold the blobs and manifests a manifest references,
-/// even if another repository holds them (ADR 1, point 4). A failed push
-/// creates no repository.
+/// The repository must hold the config and layers an image manifest
+/// references, even if another repository holds them (ADR 1, point 4). A
+/// failed push creates no repository.
 #[test]
 fn refuses_references_that_the_repository_does_not_hold() {
     let data_dir = tempfile::tempdir().expect("create a data directory");
     let kuramoci = Kuramoci::start_in(data_dir.path(), &[]);
     let image = push_image(&kuramoci, "a", OCI_MANIFEST, "a");
-    let index = index(OCI_INDEX, &[(OCI_MANIFEST, &image)]);
     let missing_layer = changed(&image, |m| {
         m["layers"][0] = descriptor(LAYER, b"missing");
     });
@@ -269,17 +269,16 @@ fn refuses_references_that_the_repository_does_not_hold() {
     let missing_upper_case = changed(&image, |m| {
         m["layers"][0] = descriptor(&nondistributable.to_uppercase(), b"missing");
     });
-    for (repository, media_type, manifest) in [
-        ("b", OCI_MANIFEST, &image),
-        ("a", OCI_INDEX, &index),
-        ("a", OCI_MANIFEST, &missing_layer),
-        ("a", OCI_MANIFEST, &missing_upper_case),
+    for (repository, manifest) in [
+        ("b", &image),
+        ("a", &missing_layer),
+        ("a", &missing_upper_case),
     ] {
         assert_blob_unknown(&put(
             &kuramoci,
             repository,
             "latest",
-            Some(media_type),
+            Some(OCI_MANIFEST),
             manifest,
         ));
     }
@@ -287,8 +286,87 @@ fn refuses_references_that_the_repository_does_not_hold() {
 
     let put_image = put(&kuramoci, "a", &sha256(&image), Some(OCI_MANIFEST), &image);
     assert_created(&put_image, "a", &sha256(&image));
-    let put_index = put(&kuramoci, "a", "latest", Some(OCI_INDEX), &index);
-    assert_created(&put_index, "a", &sha256(&index));
+}
+
+/// Kuramoci accepts an index even if its repository lacks some of the
+/// manifests it lists, and records them all, so that a platform pushed after
+/// the index is reachable through it. A platform the repository lacks is
+/// unknown (ADR 3). The platform still needs its blobs in the repository, even
+/// if another repository holds them (ADR 1, point 4).
+#[test]
+fn pushes_an_index_before_some_of_its_platforms() {
+    let data_dir = tempfile::tempdir().expect("create a data directory");
+    let kuramoci = Kuramoci::start_in(data_dir.path(), &[]);
+    for (name, index_type, image_type) in [
+        ("a", OCI_INDEX, OCI_MANIFEST),
+        ("b", DOCKER_LIST, DOCKER_MANIFEST),
+    ] {
+        let amd64 = push_image(&kuramoci, name, image_type, "amd64");
+        let arm64 = push_image(&kuramoci, "elsewhere", image_type, "arm64");
+        let index = index(index_type, &[(image_type, &amd64), (image_type, &arm64)]);
+        let (amd64_digest, arm64_digest) = (sha256(&amd64), sha256(&arm64));
+        let put_amd64 = put(&kuramoci, name, &amd64_digest, Some(image_type), &amd64);
+        assert_created(&put_amd64, name, &amd64_digest);
+        let put_index = put(&kuramoci, name, "latest", Some(index_type), &index);
+        assert_created(&put_index, name, &sha256(&index));
+        let mut references = vec![
+            ("manifest".to_owned(), amd64_digest.clone()),
+            ("manifest".to_owned(), arm64_digest.clone()),
+        ];
+        references.sort();
+        assert_eq!(references_of(data_dir.path(), &sha256(&index)), references);
+
+        assert_pulls(&kuramoci, name, "latest", index_type, &index);
+        assert_pulls(&kuramoci, name, &amd64_digest, image_type, &amd64);
+        let arm64_path = format!("/v2/{name}/manifests/{arm64_digest}");
+        assert_manifest_unknown(&kuramoci, &arm64_path);
+
+        let put_arm64 = put(&kuramoci, name, &arm64_digest, Some(image_type), &arm64);
+        assert_blob_unknown(&put_arm64);
+        push_image(&kuramoci, name, image_type, "arm64");
+        let put_arm64 = put(&kuramoci, name, &arm64_digest, Some(image_type), &arm64);
+        assert_created(&put_arm64, name, &arm64_digest);
+        assert_pulls(&kuramoci, name, &arm64_digest, image_type, &arm64);
+        assert_eq!(references_of(data_dir.path(), &sha256(&index)), references);
+    }
+}
+
+/// At every level of nesting: an index is accepted without the index, the
+/// manifest list and the manifest of an unknown type that it lists, and the
+/// inner index and the list without the image manifests they list. The outer
+/// index records all three as references (ADR 3, points 1 and 2).
+#[test]
+fn pushes_nested_indexes_without_what_they_list() {
+    let data_dir = tempfile::tempdir().expect("create a data directory");
+    let kuramoci = Kuramoci::start_in(data_dir.path(), &[]);
+    let oci = push_image(&kuramoci, "a", OCI_MANIFEST, "oci");
+    let docker = push_image(&kuramoci, "a", DOCKER_MANIFEST, "docker");
+    let inner = index(OCI_INDEX, &[(OCI_MANIFEST, &oci)]);
+    let list = index(DOCKER_LIST, &[(DOCKER_MANIFEST, &docker)]);
+    let unknown = ("application/vnd.example.unknown+json", &b"unknown"[..]);
+    let outer = index(
+        OCI_INDEX,
+        &[(OCI_INDEX, &inner), (DOCKER_LIST, &list), unknown],
+    );
+    for (reference, media_type, manifest) in [
+        ("latest".to_owned(), OCI_INDEX, &outer),
+        (sha256(&inner), OCI_INDEX, &inner),
+        (sha256(&list), DOCKER_LIST, &list),
+    ] {
+        let put = put(&kuramoci, "a", &reference, Some(media_type), manifest);
+        assert_created(&put, "a", &sha256(manifest));
+        assert_pulls(&kuramoci, "a", &reference, media_type, manifest);
+    }
+    let mut references = vec![
+        ("manifest".to_owned(), sha256(&inner)),
+        ("manifest".to_owned(), sha256(&list)),
+        ("manifest".to_owned(), sha256(unknown.1)),
+    ];
+    references.sort();
+    assert_eq!(references_of(data_dir.path(), &sha256(&outer)), references);
+    for manifest in [&oci, &docker] {
+        assert_manifest_unknown(&kuramoci, &format!("/v2/a/manifests/{}", sha256(manifest)));
+    }
 }
 
 /// A damaged blob counts as absent (ADR 1, point 3).
@@ -459,19 +537,13 @@ fn answers_404_for_manifests_the_repository_does_not_hold() {
     let image = push_image(&kuramoci, "a", OCI_MANIFEST, "a");
     let put = put(&kuramoci, "a", "latest", Some(OCI_MANIFEST), &image);
     assert_created(&put, "a", &sha256(&image));
-    let manifest_unknown = error("MANIFEST_UNKNOWN", "manifest unknown to registry");
     for path in [
         "/v2/a/manifests/other".to_owned(),
         format!("/v2/a/manifests/{}", sha256(b"other")),
         "/v2/b/manifests/latest".to_owned(),
         format!("/v2/b/manifests/{}", sha256(&image)),
     ] {
-        let get = send(&kuramoci, "GET", &path, &[]);
-        assert_eq!(get.status(), 404, "{path}");
-        assert_eq!(get.body(), manifest_unknown.as_bytes(), "{path}");
-        let head = send(&kuramoci, "HEAD", &path, &[]);
-        assert_eq!(head.status(), 404, "{path}");
-        assert_eq!(head.body(), b"", "{path}");
+        assert_manifest_unknown(&kuramoci, &path);
     }
 }
 
@@ -570,6 +642,17 @@ fn assert_pulls(
         };
         assert_eq!(digest, expected, "{method} {path}");
     }
+}
+
+/// With GET and HEAD.
+fn assert_manifest_unknown(kuramoci: &Kuramoci, path: &str) {
+    let get = send(kuramoci, "GET", path, &[]);
+    assert_eq!(get.status(), 404, "{path}");
+    let manifest_unknown = error("MANIFEST_UNKNOWN", "manifest unknown to registry");
+    assert_eq!(get.body(), manifest_unknown.as_bytes(), "{path}");
+    let head = send(kuramoci, "HEAD", path, &[]);
+    assert_eq!(head.status(), 404, "{path}");
+    assert_eq!(head.body(), b"", "{path}");
 }
 
 /// The kind and digest of each reference of a manifest.

@@ -1,6 +1,6 @@
 //! Manifests, their references, subjects and tags. "Pushing Manifests",
 //! "Pushing Manifests with Subject" and "Pulling manifests", ADR 1, points 1
-//! and 4.
+//! and 4, and ADR 3.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -321,13 +321,17 @@ fn refusal(
     if stored.is_some_and(|stored| stored != manifest.media_type().as_str()) {
         return Ok(Some(PushError::ManifestInvalid));
     }
-    let held = holds_all(transaction, repository, manifest.targets())?;
+    let held = holds_blobs(transaction, repository, manifest.targets())?;
     Ok((!held).then_some(PushError::ManifestBlobUnknown))
 }
 
-/// ADR 1, point 4. A damaged blob counts as absent (point 3), and a layer that
-/// clients do not push is not needed. Stops at the first target missing.
-fn holds_all(
+/// ADR 1, point 4, as ADR 3, point 1 amends it: the repository must hold the
+/// config and layers of an image manifest, but neither a layer that clients
+/// do not push nor any manifest that an index lists. Each manifest is checked
+/// against its own targets when it is pushed, so an index at any level of
+/// nesting needs none of the manifests it lists. A damaged blob counts as
+/// absent (ADR 1, point 3). Stops at the first blob missing.
+fn holds_blobs(
     transaction: &Transaction<'_>,
     repository: i64,
     targets: &HashSet<Target>,
@@ -336,19 +340,12 @@ fn holds_all(
         "SELECT EXISTS (SELECT 1 FROM blobs
          WHERE repository_id = ?1 AND digest = ?2 AND NOT damaged)",
     )?;
-    let mut manifest = transaction.prepare(
-        "SELECT EXISTS (SELECT 1 FROM manifests WHERE repository_id = ?1 AND digest = ?2)",
-    )?;
     for target in targets {
-        let held = match target {
-            Target::Blob(digest) => {
-                blob.query_row((repository, digest.as_str()), |row| row.get(0))?
-            }
-            Target::Manifest(digest) => {
-                manifest.query_row((repository, digest.as_str()), |row| row.get(0))?
-            }
-            Target::NotPushed(_) => true,
+        let digest = match target {
+            Target::Blob(digest) => digest,
+            Target::NotPushed(_) | Target::Manifest(_) => continue,
         };
+        let held: bool = blob.query_row((repository, digest.as_str()), |row| row.get(0))?;
         if !held {
             return Ok(false);
         }
@@ -358,7 +355,9 @@ fn holds_all(
 
 /// Records every target, also the layers that clients do not push: a client
 /// may still pull such a layer from the registry if the registry holds it
-/// ("Non-Distributable Layers").
+/// ("Non-Distributable Layers"). It also records the manifests an index lists
+/// that the repository lacks, so that one pushed later is reachable through
+/// the index without a change to the index's rows (ADR 3, point 2).
 fn record_references(
     transaction: &Transaction<'_>,
     repository: i64,
