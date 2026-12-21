@@ -1,8 +1,11 @@
 //! "Listing Tags", ADR 1, point 1, and "Deleting tags", ADR 4, point 2.
 
-use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row};
+use std::sync::Arc;
 
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior};
+
+use super::garbage::Kind;
 use super::{Error, Store};
 use crate::reference::{Name, Tag};
 
@@ -58,23 +61,34 @@ impl Store {
             .await
     }
 
-    /// Removes the tag only: its manifest stays (ADR 4, point 2). Returns
-    /// whether the repository had the tag.
+    /// Removes the tag only: its manifest stays (ADR 4, point 2), recorded as
+    /// a recent root, since it may have lost its last tag (ADR 5, point 2).
+    /// Returns whether the repository had the tag.
     pub async fn delete_tag(&self, name: &Name, tag: &Tag) -> Result<bool, Error> {
         let (name, tag) = (name.clone(), tag.clone());
-        let deleted = self
-            .0
+        let recent = Arc::clone(&self.0.recent);
+        self.0
             .database
             .write(move |connection| {
-                connection.execute(
-                    "DELETE FROM tags
-                     WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
-                         AND name = ?2",
-                    (name.as_str(), tag.as_str()),
-                )
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let untagged: Option<String> = transaction
+                    .query_row(
+                        "DELETE FROM tags
+                         WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
+                             AND name = ?2
+                         RETURNING manifest",
+                        (name.as_str(), tag.as_str()),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(untagged) = &untagged {
+                    recent.record(&name, Kind::Manifest, untagged);
+                }
+                transaction.commit()?;
+                Ok(untagged.is_some())
             })
-            .await?;
-        Ok(deleted > 0)
+            .await
     }
 }
 

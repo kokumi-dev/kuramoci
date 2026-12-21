@@ -5,11 +5,13 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use hyper::body::Bytes;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::blobs::Hasher;
+use super::garbage::{Kind, RecentRoots};
 use super::referrers::MAX_DESCRIPTOR;
 use super::uploads::Batched;
 use super::{Error, PushError, Store, blocking, create_repository, discard};
@@ -145,8 +147,8 @@ impl Store {
     }
 
     /// Removes the manifest, its references and every tag that points to it,
-    /// in one transaction (ADR 4, point 3). Returns whether the repository
-    /// held the manifest.
+    /// in one transaction (ADR 4, point 3), and then forgets the manifest's
+    /// recent root. Returns whether the repository held the manifest.
     ///
     /// The references of an index that lists the manifest name its digest,
     /// not its row, so they stay: the index stays and lacks the manifest, as
@@ -155,6 +157,7 @@ impl Store {
     /// manifest name it as their subject by digest too, and stay as well.
     pub async fn delete_manifest(&self, name: &Name, digest: &Digest) -> Result<bool, Error> {
         let (name, digest) = (name.clone(), digest.clone());
+        let recent = Arc::clone(&self.0.recent);
         self.0
             .database
             .write(move |connection| {
@@ -177,6 +180,9 @@ impl Store {
                     key,
                 )?;
                 transaction.commit()?;
+                if deleted > 0 {
+                    recent.forget(&name, Kind::Manifest, digest.as_str());
+                }
                 Ok(deleted > 0)
             })
             .await
@@ -248,12 +254,14 @@ impl ManifestWriter {
             Reference::Digest(_) => None,
         };
         let (name, stored) = (name.clone(), digest.clone());
+        let recent = Arc::clone(&self.store.0.recent);
         self.store
             .0
             .database
             .write(move |connection| {
                 store(
                     connection,
+                    &recent,
                     &name,
                     &stored,
                     tag.as_ref(),
@@ -289,8 +297,13 @@ fn digest_of(reference: &Reference, content: &[u8]) -> Result<Digest, PushError>
 /// to. The first push to a repository creates it, and the first push of a
 /// manifest records its subject, `artifactType` and descriptor, which depend
 /// only on the content and the type that a later push cannot change.
+///
+/// Every push records the manifest as received (ADR 2, point 1), and a tag
+/// that moves records the manifest it pointed to, which may have lost its
+/// last tag (ADR 5, point 2). One that has another tag is kept anyway.
 fn store(
     connection: &mut Connection,
+    recent: &RecentRoots,
     name: &Name,
     digest: &Digest,
     tag: Option<&Tag>,
@@ -334,12 +347,23 @@ fn store(
         record_references(&transaction, repository, digest, manifest.targets())?;
     }
     if let Some(tag) = tag {
+        let untagged: Option<String> = transaction
+            .query_row(
+                "SELECT manifest FROM tags WHERE repository_id = ?1 AND name = ?2",
+                (repository, tag.as_str()),
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(untagged) = untagged.filter(|untagged| untagged != digest.as_str()) {
+            recent.record(name, Kind::Manifest, &untagged);
+        }
         transaction.execute(
             "INSERT INTO tags (repository_id, name, manifest) VALUES (?1, ?2, ?3)
              ON CONFLICT (repository_id, name) DO UPDATE SET manifest = excluded.manifest",
             (repository, tag.as_str(), digest.as_str()),
         )?;
     }
+    recent.record(name, Kind::Manifest, digest.as_str());
     transaction.commit()?;
     Ok(Ok(()))
 }

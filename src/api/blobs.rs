@@ -17,7 +17,9 @@ pub const DOCKER_CONTENT_DIGEST: HeaderName = HeaderName::from_static("docker-co
 /// (ADR 1, point 3). Only a GET of the whole blob checks the content against
 /// the digest, also one whose `Range` covers the whole blob. So a HEAD answers
 /// 200 for a blob whose content does not match until such a GET finds it, and
-/// a smaller part that a `Range` request asks for is served unchecked.
+/// a smaller part that a `Range` request asks for is served unchecked. A
+/// `HEAD` that finds the blob confirms it, so that garbage collection keeps it
+/// for a grace period (ADR 2, point 1).
 pub async fn get(
     api: &Api,
     name: &Name,
@@ -33,6 +35,7 @@ pub async fn get(
     let size = stored.size();
     // RFC 9110 defines `Range` for GET only.
     if request.method() == Method::HEAD {
+        api.store.confirm_blob(name, digest);
         let mut response = blob(StatusCode::OK, full(Bytes::new()));
         let headers = response.headers_mut();
         // hyper keeps it on a response to HEAD, whose body is empty.

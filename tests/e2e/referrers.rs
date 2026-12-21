@@ -1,16 +1,13 @@
 //! "Listing Referrers" and "Pushing Manifests with Subject".
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use ureq::http::Response;
 
 use crate::support::{
-    DOCKER_MANIFEST, Kuramoci, LARGEST_MANIFEST, NAME, OCI_INDEX, OCI_MANIFEST, descriptor, error,
-    header, link_target, push_blob, push_image, put, send, sha256, sha512,
+    DOCKER_MANIFEST, EMPTY, Kuramoci, LARGEST_MANIFEST, NAME, OCI_INDEX, OCI_MANIFEST, descriptor,
+    error, header, link_target, push_blob, push_image, put, referrer, send, sha256, sha512, with,
 };
 
-/// The config of an artifact without one, "Guidance for an Empty Descriptor"
-/// of the Image Spec.
-const EMPTY: &str = "application/vnd.oci.empty.v1+json";
 const SBOM: &str = "application/vnd.example.sbom.v1+json";
 const SBOM_ENCODED: &str = "application%2Fvnd.example.sbom.v1%2Bjson";
 const SIGNATURE: &str = "application/vnd.example.signature.v1";
@@ -412,35 +409,6 @@ fn refuses_invalid_subjects_artifact_types_annotations_and_last() {
         assert_eq!(get.status(), 400, "{last}");
         assert_eq!(get.body(), digest_invalid.as_bytes(), "{last}");
     }
-}
-
-/// A manifest of `media_type` with `subject`, the empty config or no
-/// manifests, and `fields`.
-fn referrer(media_type: &str, subject: &str, fields: Value) -> Vec<u8> {
-    let base = json!({
-        "schemaVersion": 2,
-        "mediaType": media_type,
-        "subject": { "mediaType": OCI_MANIFEST, "digest": subject, "size": 1 },
-    });
-    let parts = if media_type == OCI_INDEX {
-        json!({ "manifests": [] })
-    } else {
-        json!({ "config": { "mediaType": EMPTY, "digest": sha256(b"{}"), "size": 2 }, "layers": [] })
-    };
-    with(
-        &with(&serde_json::to_vec(&base).expect("serialize"), parts),
-        fields,
-    )
-}
-
-/// `manifest` with the properties of `fields` added or replaced.
-fn with(manifest: &[u8], fields: Value) -> Vec<u8> {
-    let mut manifest: Map<String, Value> = serde_json::from_slice(manifest).expect("an object");
-    let Value::Object(fields) = fields else {
-        panic!("not an object: {fields}");
-    };
-    manifest.extend(fields);
-    serde_json::to_vec(&manifest).expect("serialize the manifest")
 }
 
 /// Pushes `manifest` by digest and returns the descriptor that lists it, with

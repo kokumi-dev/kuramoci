@@ -3,6 +3,7 @@
 
 mod blobs;
 mod database;
+mod garbage;
 mod locks;
 mod manifests;
 mod recovery;
@@ -24,6 +25,7 @@ use tokio::sync::Semaphore;
 
 pub use blobs::{BlobDelete, BlobReader, BlobWriter};
 use database::Database;
+use garbage::RecentRoots;
 use locks::Locks;
 pub use manifests::{ManifestWriter, StoredManifest};
 pub use referrers::ReferrerPage;
@@ -44,7 +46,6 @@ const UPLOADS: &str = "uploads";
 #[derive(Debug)]
 pub struct DataDir {
     _lock: File,
-    foreign_database: Option<PathBuf>,
     store: Store,
 }
 
@@ -74,13 +75,14 @@ impl DataDir {
         let last_use = LastUse::load(&database).map_err(Error::database(&database_path))?;
         Ok(Self {
             _lock: lock,
-            foreign_database,
             store: Store(Arc::new(Shared {
                 dir: path.clone(),
                 database: Database::new(database_path, database),
+                foreign_database,
                 publishing: Locks::default(),
                 uploads: Locks::default(),
                 last_use,
+                recent: Arc::default(),
                 manifests_in_memory: Semaphore::new(manifests::IN_MEMORY),
             })),
         })
@@ -88,7 +90,7 @@ impl DataDir {
 
     /// A new database is foreign too: only the first start writes the ID.
     pub fn foreign_database(&self) -> Option<&Path> {
-        self.foreign_database.as_deref()
+        self.store.0.foreign_database.as_deref()
     }
 
     pub fn store(&self) -> Store {
@@ -104,10 +106,15 @@ pub struct Store(Arc<Shared>);
 struct Shared {
     dir: PathBuf,
     database: Database,
+    /// The database's path, if it does not belong to `dir`.
+    foreign_database: Option<PathBuf>,
     /// ADR 1, point 3.
     publishing: Locks<Digest>,
     uploads: Locks<UploadId>,
     last_use: LastUse,
+    /// ADR 2, point 2. Shared with the closures that write rows, which
+    /// record their roots in their transactions.
+    recent: Arc<RecentRoots>,
     /// Manifest pushes whose content is in memory.
     manifests_in_memory: Semaphore,
 }
