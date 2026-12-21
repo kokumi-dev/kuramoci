@@ -16,8 +16,8 @@ use super::locks::Guard;
 use super::{Error, PushError, Store, UPLOADS, blocking, discard, sync_dir, unpoisoned};
 use crate::reference::{Name, UploadId};
 
-/// Frames are collected until they reach this size, so that small frames do
-/// not each take a blocking thread.
+/// Small frames are gathered into batches of this size, so that they do not
+/// each take a blocking thread.
 const BATCH: usize = 128 * 1024;
 
 impl Store {
@@ -249,16 +249,21 @@ impl Chunk {
     }
 }
 
-/// Writes frames to an upload file on a blocking thread once they add up to
-/// `BATCH` bytes.
+/// Writes a body to an upload file on blocking threads, in batches of
+/// `BATCH` bytes. A frame is a slice of hyper's read buffer and keeps all of
+/// that buffer alive, so no frame waits until frames add up to a batch: each
+/// part of it is either copied into one reused buffer or written as it is, as
+/// `write` describes. A body then holds at most a batch and the frame being
+/// written, however its bytes arrive.
 #[derive(Debug)]
 pub(super) struct Batched<W> {
     /// `None` once `finish` took it, or a blocking task that had it was
     /// interrupted.
     target: Option<W>,
     path: PathBuf,
-    frames: Vec<Bytes>,
-    len: usize,
+    /// What is not written yet. Allocated at the first frame that is copied,
+    /// with room for a batch, it moves to each blocking write and back.
+    batch: Vec<u8>,
     /// What reached the target in full.
     written: u64,
 }
@@ -268,17 +273,28 @@ impl<W: Write + Send + 'static> Batched<W> {
         Self {
             target: Some(target),
             path,
-            frames: Vec::new(),
-            len: 0,
+            batch: Vec::new(),
             written: 0,
         }
     }
 
-    pub(super) async fn write(&mut self, data: Bytes) -> Result<(), Error> {
-        self.len += data.len();
-        self.frames.push(data);
-        if self.len >= BATCH {
-            self.flush().await?;
+    /// What is left of a frame is written as it is if it is at least a batch
+    /// and the batch is empty. Otherwise it is copied, up to the room left in
+    /// the batch, and the batch is written once it is full.
+    pub(super) async fn write(&mut self, mut data: Bytes) -> Result<(), Error> {
+        while !data.is_empty() {
+            if self.batch.is_empty() && data.len() >= BATCH {
+                self.write_out(data).await?;
+                return Ok(());
+            }
+            if self.batch.capacity() == 0 {
+                self.batch.reserve_exact(BATCH);
+            }
+            let len = data.len().min(BATCH - self.batch.len());
+            self.batch.extend_from_slice(&data.split_to(len));
+            if self.batch.len() == BATCH {
+                self.flush().await?;
+            }
         }
         Ok(())
     }
@@ -287,28 +303,41 @@ impl<W: Write + Send + 'static> Batched<W> {
         self.written
     }
 
-    /// Writes the frames that are left and gives the target back.
+    /// Writes what is left, frees the batch and gives the target back.
     pub(super) async fn finish(&mut self) -> Result<W, Error> {
         self.flush().await?;
+        self.batch = Vec::new();
         self.target.take().ok_or(Error::Interrupted)
     }
 
+    /// A batch that fails to write is dropped, so that `finish` does not
+    /// write it again after what may have reached the target.
     async fn flush(&mut self) -> Result<(), Error> {
-        if self.frames.is_empty() {
+        if self.batch.is_empty() {
             return Ok(());
         }
-        let frames = mem::take(&mut self.frames);
-        let len = mem::take(&mut self.len);
+        let batch = mem::take(&mut self.batch);
+        let mut batch = self.write_out(batch).await?;
+        batch.clear();
+        self.batch = batch;
+        Ok(())
+    }
+
+    /// Writes `data` on a blocking thread and gives it back.
+    async fn write_out<D>(&mut self, data: D) -> Result<D, Error>
+    where
+        D: AsRef<[u8]> + Send + 'static,
+    {
         let mut target = self.target.take().ok_or(Error::Interrupted)?;
-        let (target, written) = blocking(move || {
-            let written = frames.iter().try_for_each(|data| target.write_all(data));
-            (target, written)
+        let (target, data, written) = blocking(move || {
+            let written = target.write_all(data.as_ref());
+            (target, data, written)
         })
         .await?;
         self.target = Some(target);
         written.map_err(Error::io("write", &self.path))?;
-        self.written += len as u64;
-        Ok(())
+        self.written += data.as_ref().len() as u64;
+        Ok(data)
     }
 }
 
@@ -400,5 +429,71 @@ impl LastUse {
         unpoisoned(&self.0)
             .get(id)
             .is_some_and(|used| used.elapsed() >= timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps what it is given, and the size of each write.
+    #[derive(Debug, Default)]
+    struct Writes {
+        data: Vec<u8>,
+        sizes: Vec<usize>,
+        fail: bool,
+    }
+
+    impl Write for Writes {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.fail {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.data.extend_from_slice(data);
+            self.sizes.push(data.len());
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A byte, a frame that fills the batch and leaves a byte over, a frame
+    /// that fills it and leaves more than a batch over, and the rest.
+    #[tokio::test]
+    async fn writes_full_batches_and_large_frames_as_they_are() {
+        let content: Vec<u8> = (0..=u8::MAX).cycle().take(4 * BATCH).collect();
+        let mut batched = Batched::new(Writes::default(), PathBuf::new());
+        for frame in [
+            0..1,
+            1..BATCH + 1,
+            BATCH + 1..3 * BATCH + 1,
+            3 * BATCH + 1..4 * BATCH,
+        ] {
+            let frame = Bytes::copy_from_slice(&content[frame]);
+            batched.write(frame).await.expect("write a frame");
+        }
+        let writes = batched.finish().await.expect("finish");
+        assert_eq!(batched.batch.capacity(), 0);
+        assert!(writes.data == content);
+        assert_eq!(writes.sizes, [BATCH, BATCH, BATCH + 1, BATCH - 1]);
+        assert_eq!(batched.written(), content.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn drops_a_batch_that_fails_to_write() {
+        let failing = Writes {
+            fail: true,
+            ..Writes::default()
+        };
+        let mut batched = Batched::new(failing, PathBuf::new());
+        let frame = Bytes::from(vec![0; BATCH]);
+        batched.write(frame.slice(..1)).await.expect("copy a frame");
+        assert!(batched.write(frame).await.is_err());
+        // The target still fails, so `finish` succeeds only if it writes
+        // nothing.
+        assert!(batched.finish().await.is_ok());
+        assert_eq!(batched.written(), 0);
     }
 }
