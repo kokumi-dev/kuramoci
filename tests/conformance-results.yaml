@@ -26,29 +26,29 @@ apis:
   Referrers: FAIL
   Tag delete: Skip
   Tag delete atomic: Skip
-  Tag listing: FAIL
+  Tag listing: Pass
 data:
-  Artifact: FAIL
-  Artifact Index: FAIL
-  Artifact without Layers: FAIL
+  Artifact: Pass
+  Artifact Index: Pass
+  Artifact without Layers: Pass
   Artifacts with Subject: FAIL
   Bad Digest Image: Pass
   Blobs sha256: Pass
   Blobs sha512: Pass
-  Custom Fields: FAIL
-  Data Field: FAIL
+  Custom Fields: Pass
+  Data Field: Pass
   Digest Algorithm sha512: Pass
-  Empty Index: FAIL
-  Image: FAIL
-  Image Uncompressed: FAIL
-  Image with Large Manifest: FAIL
-  Index: FAIL
+  Empty Index: Pass
+  Image: Pass
+  Image Uncompressed: Pass
+  Image with Large Manifest: Pass
+  Index: Pass
   Index with Subject: FAIL
   Invalid Manifest Digest: Pass
   Missing Subject: FAIL
-  Nested Index: FAIL
-  No Layers: FAIL
-  Non-distributable Layers: FAIL
+  Nested Index: Pass
+  No Layers: Pass
+  Non-distributable Layers: Pass
   Sparse Manifests: Disabled
   Tag Param: Disabled
   Tag Param sha512: Disabled

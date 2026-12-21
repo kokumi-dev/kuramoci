@@ -42,10 +42,8 @@ fn paths_outside_the_api_answer_404() {
 fn valid_requests_answer_name_unknown() {
     let kuramoci = Kuramoci::start(&[]);
     let requests = [
-        ("GET", format!("/v2/{NAME}/tags/list")),
-        ("HEAD", format!("/v2/{NAME}/tags/list")),
-        ("GET", format!("/v2/{NAME}/tags/list?n=1&last=a")),
         ("GET", format!("/v2/{NAME}/referrers/{DIGEST}")),
+        ("HEAD", format!("/v2/{NAME}/referrers/{DIGEST}")),
         (
             "GET",
             format!("/v2/{NAME}/referrers/{DIGEST}?artifactType=a%2Fb"),

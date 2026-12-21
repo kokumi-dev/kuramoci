@@ -12,4 +12,5 @@ mod mounts;
 mod server;
 mod storage;
 mod support;
+mod tags;
 mod uploads;

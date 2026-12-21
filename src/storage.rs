@@ -6,6 +6,7 @@ mod database;
 mod locks;
 mod manifests;
 mod recovery;
+mod tags;
 mod uploads;
 
 use std::convert::identity;
