@@ -2,9 +2,12 @@
 //! a repository mounts one. ADR 1, points 2 and 3.
 
 use std::convert::identity;
-use std::fs::{self, File};
+use std::fmt;
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use hyper::body::Bytes;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -13,40 +16,116 @@ use sha2::{Digest as _, Sha256, Sha512};
 use super::uploads::{Batched, Chunk, SessionLock, cut_back};
 use super::{
     BLOBS, Error, PushError, Store, blocking, create_dir, create_repository, discard, sync_dir,
+    unpoisoned,
 };
 use crate::reference::{Digest, Name, UploadId, to_hex};
 
 impl Store {
-    pub async fn blob_size(&self, name: &Name, digest: &Digest) -> Result<Option<u64>, Error> {
-        let (name, digest) = (name.clone(), digest.clone());
-        self.0
-            .database
-            .read(move |connection| size(connection, &name, &digest))
-            .await
+    /// The blob's file, opened while its row is read (ADR 1, point 1). `None`
+    /// if the repository does not hold the blob, or if the file is missing or
+    /// its length differs from the size that the row records, which marks the
+    /// blob damaged (point 3).
+    pub async fn open_blob(&self, name: &Name, digest: &Digest) -> Result<Option<BlobFile>, Error> {
+        let path = self.blob_path(digest);
+        let found = {
+            let (name, digest, path) = (name.clone(), digest.clone(), path.clone());
+            self.0
+                .database
+                .read(move |connection| {
+                    let transaction = connection.transaction()?;
+                    let found = size(&transaction, &name, &digest)?
+                        .map(|size| (open_if_exists(&path), size));
+                    transaction.commit()?;
+                    Ok(found)
+                })
+                .await?
+        };
+        let Some((opened, size)) = found else {
+            return Ok(None);
+        };
+        let Some((file, metadata)) = opened.map_err(Error::io("open", &path))? else {
+            self.mark_damaged(digest, Damage::Missing).await;
+            return Ok(None);
+        };
+        let (id, len) = (FileId::of(&metadata), metadata.len());
+        if len != size {
+            let damage = Damage::Size {
+                _file: file,
+                id,
+                len,
+                size,
+            };
+            self.mark_damaged(digest, damage).await;
+            return Ok(None);
+        }
+        Ok(Some(BlobFile {
+            store: self.clone(),
+            digest: digest.clone(),
+            file,
+            id,
+            size,
+        }))
     }
 
-    /// Opens the file while the row is read, ADR 1, point 1.
-    pub async fn open_blob(
-        &self,
-        name: &Name,
-        digest: &Digest,
-    ) -> Result<Option<(File, u64)>, Error> {
+    /// Marks every row of the digest damaged: the repositories that hold the
+    /// blob share its file (ADR 1, point 2), and each counts it as absent
+    /// until a push replaces the file and clears the marks (point 3).
+    ///
+    /// The damage was found on an older snapshot, whose row may have been
+    /// removed since, with its file, or whose file a push may have replaced
+    /// since. Under the digest lock, no push replaces the file and no delete
+    /// removes it. So the rows are marked only if the blob's path still names
+    /// the file found damaged, or no file at all, which no row may lack.
+    ///
+    /// The report is written in the closure that marks the rows: once the
+    /// database runs a closure, it runs to the end even if the request is
+    /// dropped, and a shutdown waits for it. A mark that the request had to
+    /// report itself could commit unreported, and every later request would
+    /// find the rows marked already and report nothing.
+    ///
+    /// A request dropped before the closure runs marks nothing, and a later
+    /// request finds the damage again. One dropped after it may release the
+    /// digest lock before the rows are marked. A push can then replace the
+    /// file, but the closure holds the database's writer, which takes its
+    /// users in turn, so the push commits after the mark and clears it.
+    async fn mark_damaged(&self, digest: &Digest, damage: Damage) {
+        if let Err(err) = self.mark_if_still_damaged(digest, &damage).await {
+            crate::report(&format!(
+                "cannot mark blob {digest} damaged ({damage}): {err}"
+            ));
+        }
+    }
+
+    async fn mark_if_still_damaged(&self, digest: &Digest, damage: &Damage) -> Result<(), Error> {
+        let _lock = self.0.publishing.lock(digest.clone()).await;
         let path = self.blob_path(digest);
-        let (name, digest, file_path) = (name.clone(), digest.clone(), path.clone());
-        let found = self
-            .0
+        let found = damage.file();
+        let still_damaged = blocking(move || match fs::metadata(&path) {
+            Ok(metadata) => Ok(Some(FileId::of(&metadata)) == found),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(Error::io("read", &path)(err)),
+        })
+        .await??;
+        if !still_damaged {
+            return Ok(());
+        }
+        let report = format!(
+            "blob {digest} is damaged, {damage}; it counts as absent until it is pushed again"
+        );
+        let digest = digest.clone();
+        self.0
             .database
-            .read(move |connection| {
-                let transaction = connection.transaction()?;
-                let found =
-                    size(&transaction, &name, &digest)?.map(|size| (File::open(&file_path), size));
-                transaction.commit()?;
-                Ok(found)
+            .write(move |connection| {
+                let marked = connection.execute(
+                    "UPDATE blobs SET damaged = 1 WHERE digest = ?1 AND NOT damaged",
+                    [digest.as_str()],
+                )?;
+                if marked > 0 {
+                    crate::report(&report);
+                }
+                Ok(())
             })
-            .await?;
-        found
-            .map(|(file, size)| Ok((file.map_err(Error::io("open", &path))?, size)))
-            .transpose()
+            .await
     }
 
     /// "Mounting a blob from another repository". Returns whether the blob is
@@ -232,6 +311,175 @@ fn is_damaged(connection: &Connection, digest: &Digest) -> rusqlite::Result<bool
         [digest.as_str()],
         |row| row.get(0),
     )
+}
+
+/// `None` if the file is missing.
+fn open_if_exists(path: &Path) -> io::Result<Option<(File, Metadata)>> {
+    match File::open(path) {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            Ok(Some((file, metadata)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// A file's device and inode number, by which a path can be checked to still
+/// name the file. Only while the file is open: once a file is deleted and
+/// closed, a new file can take its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+impl FileId {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+}
+
+/// What a request found wrong with a blob's file. It keeps the file found
+/// damaged open, see `FileId`.
+#[derive(Debug)]
+enum Damage {
+    Missing,
+    /// The file's length is `len`, its rows record `size`.
+    Size {
+        _file: File,
+        id: FileId,
+        len: u64,
+        size: u64,
+    },
+    /// The content that the reader read does not match the digest.
+    Content(Arc<Reader>),
+}
+
+impl Damage {
+    /// The file found damaged. `None` if it was missing.
+    fn file(&self) -> Option<FileId> {
+        match self {
+            Self::Missing => None,
+            Self::Size { id, .. } => Some(*id),
+            Self::Content(reader) => Some(reader.blob.id),
+        }
+    }
+}
+
+impl fmt::Display for Damage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => write!(f, "its file is missing"),
+            Self::Size { len, size, .. } => write!(f, "its file holds {len} bytes, not {size}"),
+            Self::Content(_) => write!(f, "its content does not match the digest"),
+        }
+    }
+}
+
+/// A blob's file, opened while its row was read, and as long as the row
+/// records.
+#[derive(Debug)]
+pub struct BlobFile {
+    store: Store,
+    digest: Digest,
+    file: File,
+    id: FileId,
+    size: u64,
+}
+
+impl BlobFile {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Reads parts of the content as they are: only a read of the whole
+    /// content can check it against the digest.
+    pub fn unchecked(self) -> BlobReader {
+        BlobReader(Arc::new(Reader {
+            blob: self,
+            check: None,
+        }))
+    }
+
+    /// Reads the whole content, in order from its start, and checks it against
+    /// the digest before it returns the last part. If the content does not
+    /// match, the read fails and the blob is marked damaged (ADR 1, point 3),
+    /// so that the content never arrives in full. A digest that Kuramoci
+    /// cannot check has no row, since no upload of it is accepted.
+    pub fn checked(self) -> BlobReader {
+        let check = Hasher::new(&self.digest).map(|hasher| Mutex::new(Check { hasher, hashed: 0 }));
+        BlobReader(Arc::new(Reader { blob: self, check }))
+    }
+}
+
+/// Reads a blob's content a part at a time, on blocking threads.
+#[derive(Debug, Clone)]
+pub struct BlobReader(Arc<Reader>);
+
+#[derive(Debug)]
+struct Reader {
+    blob: BlobFile,
+    /// `None` if the content is not checked.
+    check: Option<Mutex<Check>>,
+}
+
+/// What a checked read has hashed so far.
+#[derive(Debug)]
+struct Check {
+    hasher: Hasher,
+    hashed: u64,
+}
+
+impl BlobReader {
+    /// `len` bytes from `offset`.
+    pub async fn read(&self, offset: u64, len: usize) -> io::Result<Bytes> {
+        let reader = Arc::clone(&self.0);
+        let (data, intact) = blocking(move || reader.read(offset, len))
+            .await
+            .map_err(io::Error::other)??;
+        if !intact {
+            let blob = &self.0.blob;
+            let damage = Damage::Content(Arc::clone(&self.0));
+            blob.store.mark_damaged(&blob.digest, damage).await;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the content does not match the digest",
+            ));
+        }
+        Ok(data)
+    }
+}
+
+impl Reader {
+    /// The data, and whether the content can still match the digest.
+    fn read(&self, offset: u64, len: usize) -> io::Result<(Bytes, bool)> {
+        let mut data = vec![0; len];
+        // Fails on a file shorter than its row says.
+        self.blob.file.read_exact_at(&mut data, offset)?;
+        let intact = match &self.check {
+            Some(check) => unpoisoned(check).update(offset, &data, &self.blob)?,
+            None => true,
+        };
+        Ok((Bytes::from(data), intact))
+    }
+}
+
+impl Check {
+    /// Hashes `data`, read at `offset`. Returns whether the content can still
+    /// match the digest, and after its last part, whether it does.
+    fn update(&mut self, offset: u64, data: &[u8], blob: &BlobFile) -> io::Result<bool> {
+        // A hash of parts out of order would condemn intact content.
+        if offset != self.hashed {
+            return Err(io::Error::other("a checked blob was read out of order"));
+        }
+        self.hasher.update(data);
+        self.hashed += data.len() as u64;
+        Ok(self.hashed < blob.size || self.hasher.clone().finish() == blob.digest.encoded())
+    }
 }
 
 #[derive(Debug)]
@@ -432,7 +680,7 @@ fn sync_parents(from: &Path, to: &Path) -> Result<(), Error> {
 
 /// "Registered algorithms" of the Image Spec. Kuramoci cannot check a digest
 /// of any other algorithm.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Hasher {
     Sha256(Sha256),
     Sha512(Sha512),
