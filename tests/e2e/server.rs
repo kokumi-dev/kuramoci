@@ -1,10 +1,11 @@
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::support::{
-    Kuramoci, OCI_MANIFEST, OK, TIMEOUT, get_v2, push_blob, push_image, put, read_head,
-    read_status_line, read_until_closed, send_get_v2,
+    Kuramoci, OCI_MANIFEST, OK, TIMEOUT, error, get_v2, push_blob, push_image, put, read_head,
+    read_status_line, read_until_closed, send_get_v2, send_part, sha256, start_upload,
 };
 
 const PARTIAL_REQUEST: &[u8] = b"GET /v2/ HTTP/1.1\r\nHost: kuramoci\r\n";
@@ -170,4 +171,233 @@ fn timed_get(stream: &mut TcpStream, path: &str, body: &[u8]) -> Duration {
     let time = start.elapsed();
     assert!(received == body, "GET {path}");
     time
+}
+
+/// Far more than the socket buffers of a connection hold.
+const LARGE_BODY: usize = 64 * 1024 * 1024;
+
+/// Losing an answer is a race, so each request is sent several times.
+const REPEATS: usize = 5;
+
+/// Kuramoci answers these requests before it reads their bodies. A client
+/// that writes all of its body before it reads can write all of it, and then
+/// reads the whole answer. If the write fails, Go's HTTP client reports that
+/// instead of the answer.
+#[test]
+fn answers_a_client_that_sends_its_body_before_it_reads() {
+    let kuramoci = Kuramoci::start(&[]);
+    let session = start_upload(&kuramoci, "a");
+    let requests = [
+        (
+            format!("PATCH {session}"),
+            format!("Content-Range: 1-{LARGE_BODY}\r\n"),
+            "416 Range Not Satisfiable",
+            error("BLOB_UPLOAD_INVALID", "chunk out of order"),
+        ),
+        (
+            "PATCH /v2/a/blobs/uploads/unknown".to_owned(),
+            String::new(),
+            "404 Not Found",
+            error("BLOB_UPLOAD_UNKNOWN", "blob upload unknown to registry"),
+        ),
+        (
+            format!("PUT {session}?digest=sha256:invalid"),
+            String::new(),
+            "400 Bad Request",
+            error("DIGEST_INVALID", "invalid digest"),
+        ),
+        (
+            "PUT /v2/a/manifests/latest".to_owned(),
+            String::new(),
+            "413 Payload Too Large",
+            error("MANIFEST_INVALID", "manifest too large"),
+        ),
+    ];
+    let zeros = vec![0; 1024 * 1024];
+    for (request, headers, status, body) in &requests {
+        for _ in 0..REPEATS {
+            let mut stream = kuramoci.connect();
+            stream
+                .set_write_timeout(Some(TIMEOUT))
+                .expect("set the write timeout");
+            write!(
+                stream,
+                "{request} HTTP/1.1\r\nHost: kuramoci\r\n{headers}\
+                 Content-Length: {LARGE_BODY}\r\n\r\n"
+            )
+            .expect("send the head");
+            for _ in 0..LARGE_BODY / zeros.len() {
+                stream.write_all(&zeros).expect("send the body");
+            }
+            let response = read_until_closed(&mut stream);
+            let response = String::from_utf8_lossy(&response);
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                "{request}: {response}"
+            );
+            assert!(response.ends_with(body.as_str()), "{request}: {response}");
+        }
+    }
+}
+
+/// More than the client sends before it is cut off.
+const ENDLESS: u64 = 1 << 40;
+
+/// A client that never stops sending its body can read the answer for
+/// `--body-timeout` after it, and is then cut off. A stop that begins
+/// meanwhile waits for that.
+#[test]
+fn cuts_off_a_client_that_never_stops_sending() {
+    let body_timeout = Duration::from_secs(1);
+    let mut kuramoci = Kuramoci::start(&["--body-timeout", "1"]);
+    let session = start_upload(&kuramoci, "a");
+    let mut stream = kuramoci.connect();
+    stream
+        .set_write_timeout(Some(TIMEOUT))
+        .expect("set the write timeout");
+    let mut sending = stream.try_clone().expect("clone the stream");
+    let start = Instant::now();
+    let sender = thread::spawn(move || -> io::Result<()> {
+        write!(
+            sending,
+            "PATCH {session} HTTP/1.1\r\nHost: kuramoci\r\nContent-Range: 1-{ENDLESS}\r\n\
+             Content-Length: {ENDLESS}\r\n\r\n"
+        )?;
+        let zeros = vec![0; 64 * 1024];
+        while start.elapsed() < TIMEOUT {
+            sending.write_all(&zeros)?;
+        }
+        Ok(())
+    });
+
+    let response = read_until_closed(&mut stream);
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"),
+        "{response}"
+    );
+    kuramoci.terminate();
+    let sent = sender.join().expect("the sender");
+    let cut_off = start.elapsed();
+    assert!(sent.is_err(), "not cut off after {cut_off:?}");
+    assert!(
+        body_timeout <= cut_off && cut_off < 2 * body_timeout,
+        "cut off after {cut_off:?}"
+    );
+    let status = kuramoci.wait();
+    assert!(status.success(), "{status}");
+}
+
+/// A client that sends `Expect: 100-continue` gets the answer without
+/// sending its body, and then the end of the connection: Kuramoci shuts down
+/// its side before it lingers.
+#[test]
+fn answers_a_client_that_expects_100_continue_without_its_body() {
+    let kuramoci = Kuramoci::start(&[]);
+    let session = start_upload(&kuramoci, "a");
+    let mut stream = kuramoci.connect();
+    write!(
+        stream,
+        "PATCH {session} HTTP/1.1\r\nHost: kuramoci\r\nExpect: 100-continue\r\n\
+         Content-Range: 1-7\r\nContent-Length: 7\r\n\r\n"
+    )
+    .expect("send the head");
+    let response = read_until_closed(&mut stream);
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"),
+        "{response}"
+    );
+    assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
+    let out_of_order = error("BLOB_UPLOAD_INVALID", "chunk out of order");
+    assert!(response.ends_with(&out_of_order), "{response}");
+}
+
+/// A short body that arrives with its head is in hyper's buffer when the
+/// answer leaves it unread, and hyper would read it and keep the connection
+/// alive. Kuramoci closes the connection instead, as after any answer that
+/// leaves the body unread.
+#[test]
+fn closes_the_connection_after_a_short_body_left_unread() {
+    let kuramoci = Kuramoci::start(&[]);
+    let session = start_upload(&kuramoci, "a");
+    let mut stream = kuramoci.connect();
+    write!(
+        stream,
+        "PATCH {session} HTTP/1.1\r\nHost: kuramoci\r\nContent-Range: 1-7\r\n\
+         Content-Length: 7\r\n\r\ncontent"
+    )
+    .expect("send the request");
+    let head = read_head(&mut stream).expect("read the head");
+    assert!(
+        head.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+    let out_of_order = error("BLOB_UPLOAD_INVALID", "chunk out of order");
+    assert_eq!(read_until_closed(&mut stream), out_of_order.as_bytes());
+}
+
+/// A body that stops arriving is answered after `--body-timeout`, and its
+/// connection then closes at once, without lingering: its client is not
+/// sending. With one connection allowed, the next one is served right after
+/// the answer.
+#[test]
+fn closes_the_connection_of_a_timed_out_body_at_once() {
+    let body_timeout = Duration::from_secs(1);
+    let kuramoci = Kuramoci::start(&["--body-timeout", "1", "--max-connections", "1"]);
+    let session = start_upload(&kuramoci, "a");
+    let mut stalled = send_part(&kuramoci, "PATCH", &session);
+    let status = read_status_line(&mut stalled).expect("read the response");
+    assert_eq!(status, "HTTP/1.1 408 Request Timeout");
+    let answered = Instant::now();
+
+    let mut next = kuramoci.connect();
+    assert_eq!(get_v2(&mut next), OK);
+    let served = answered.elapsed();
+    assert!(served < body_timeout / 2, "served after {served:?}");
+}
+
+/// Bodies read to their end, also one that is chunked or answered with an
+/// error, keep the connection alive. The idle connection then does not delay
+/// a stop: lingering would hold it for `--body-timeout`, longer than the test
+/// waits.
+#[test]
+fn keeps_a_connection_alive_after_bodies_read_to_their_end() {
+    let mut kuramoci = Kuramoci::start(&["--body-timeout", "60"]);
+    let session = start_upload(&kuramoci, "a");
+    let mut stream = kuramoci.connect();
+    write!(
+        stream,
+        "PATCH {session} HTTP/1.1\r\nHost: kuramoci\r\nTransfer-Encoding: chunked\r\n\r\n\
+         7\r\ncontent\r\n0\r\n\r\n"
+    )
+    .expect("send a chunked PATCH");
+    let head = read_head(&mut stream).expect("read the head");
+    assert!(head.starts_with("HTTP/1.1 202 Accepted\r\n"), "{head}");
+    assert!(!head.contains("connection: close"), "{head}");
+
+    write!(
+        stream,
+        "PUT {session}?digest={} HTTP/1.1\r\nHost: kuramoci\r\nContent-Length: 7\r\n\r\n\
+         content",
+        sha256(b"other")
+    )
+    .expect("send a PUT");
+    let head = read_head(&mut stream).expect("read the head");
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+    assert!(!head.contains("connection: close"), "{head}");
+    let digest_invalid = error(
+        "DIGEST_INVALID",
+        "provided digest did not match uploaded content",
+    );
+    let mut body = vec![0; digest_invalid.len()];
+    stream.read_exact(&mut body).expect("read the body");
+    assert_eq!(body, digest_invalid.as_bytes());
+
+    assert_eq!(get_v2(&mut stream), OK);
+    kuramoci.terminate();
+    let status = kuramoci.wait();
+    assert!(status.success(), "{status}");
+    assert_eq!(read_until_closed(&mut stream), b"");
 }

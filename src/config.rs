@@ -16,7 +16,7 @@ Options:
       --data-dir <PATH>           Directory for content [default: /var/lib/kuramoci]
       --listen <IP:PORT>          Address to listen on [default: 127.0.0.1:5000]
       --header-timeout <SECONDS>  Time a client has to send request headers [default: 30]
-      --body-timeout <SECONDS>    Time a request body may pause [default: 30]
+      --body-timeout <SECONDS>    Time a body may pause, or go on after its answer [default: 30]
       --upload-timeout <SECONDS>  Time an upload may go unused before it is deleted [default: 86400]
       --max-connections <NUMBER>  Connections served at once, others wait [default: 256]
   -h, --help                      Print this help
@@ -36,6 +36,8 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Also limits how long a connection may stay idle between requests.
     pub header_timeout: Duration,
+    /// Also limits how long a connection goes on reading a body that is
+    /// still arriving after its answer.
     pub body_timeout: Duration,
     pub upload_timeout: Duration,
     pub max_connections: usize,

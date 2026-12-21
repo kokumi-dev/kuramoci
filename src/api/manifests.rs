@@ -1,13 +1,13 @@
 use std::io;
 use std::time::Duration;
 
-use hyper::body::{Body as _, Incoming};
+use hyper::body::Body as _;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, LOCATION};
 use hyper::{Request, Response, StatusCode};
 
 use super::blobs::DOCKER_CONTENT_DIGEST;
 use super::body::SizedBody;
-use super::{Api, Body, Error, empty, header_value, internal, next_data, push_error};
+use super::{Api, Body, Error, RequestBody, empty, header_value, internal, next_data, push_error};
 use crate::manifest::MediaType;
 use crate::reference::{Name, Reference};
 use crate::storage::{ManifestWriter, StoredManifest};
@@ -19,7 +19,7 @@ pub async fn get(
     api: &Api,
     name: &Name,
     reference: &Reference,
-    request: &Request<Incoming>,
+    request: &Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let manifest = api
         .store
@@ -46,7 +46,7 @@ pub async fn put(
     api: &Api,
     name: &Name,
     reference: &Reference,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let content_type = content_type(request.headers())?;
     let body = request.into_body();
@@ -103,7 +103,7 @@ fn content_type(headers: &HeaderMap) -> Result<Option<MediaType>, Error> {
 
 async fn receive(
     writer: &mut ManifestWriter,
-    mut body: Incoming,
+    mut body: RequestBody,
     timeout: Duration,
 ) -> Result<(), Error> {
     while let Some(data) = next_data(&mut body, timeout, Error::ManifestInvalid).await? {

@@ -1,11 +1,10 @@
 use std::num::IntErrorKind;
 
-use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue, LINK};
 use hyper::{Request, Response};
 use serde_json::json;
 
-use super::{Api, Body, Error, full, header_value, internal, query};
+use super::{Api, Body, Error, RequestBody, full, header_value, internal, query};
 use crate::reference::{Name, Tag};
 
 /// The most tags a page holds, whatever `n` asks for. "Listing Tags" allows
@@ -20,7 +19,7 @@ const PAGE: usize = 500;
 pub async fn list(
     api: &Api,
     name: &Name,
-    request: &Request<Incoming>,
+    request: &Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let query = request.uri().query();
     let page_size = page_size(query)?;

@@ -1,4 +1,4 @@
-use hyper::body::{Bytes, Incoming};
+use hyper::body::Bytes;
 use hyper::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue,
 };
@@ -6,7 +6,7 @@ use hyper::{Method, Request, Response, StatusCode};
 
 use super::body::SizedBody;
 use super::range::Range;
-use super::{Api, Body, Error, empty, full, header_value, internal};
+use super::{Api, Body, Error, RequestBody, empty, full, header_value, internal};
 use crate::reference::{Digest, Name};
 use crate::storage::BlobReader;
 
@@ -22,7 +22,7 @@ pub async fn get(
     api: &Api,
     name: &Name,
     digest: &Digest,
-    request: &Request<Incoming>,
+    request: &Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let stored = api
         .store
