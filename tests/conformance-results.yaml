@@ -1,8 +1,8 @@
 apis:
   Blob anonymous mount: Skip
   Blob chunked: Pass
-  Blob delete: Skip
-  Blob delete atomic: Skip
+  Blob delete: Pass
+  Blob delete atomic: Pass
   Blob get: Pass
   Blob get range: Pass
   Blob head: Pass
@@ -12,8 +12,8 @@ apis:
   Blob push: Pass
   Blob streaming: Pass
   Blob upload cancel: Disabled
-  Manifest delete: Skip
-  Manifest delete atomic: Skip
+  Manifest delete: Pass
+  Manifest delete atomic: Pass
   Manifest get by digest: Pass
   Manifest get by tag: Pass
   Manifest head by digest: Pass
@@ -24,8 +24,8 @@ apis:
   Manifest put with tag params: Disabled
   Ping: Pass
   Referrers: Pass
-  Tag delete: Skip
-  Tag delete atomic: Skip
+  Tag delete: Pass
+  Tag delete atomic: Pass
   Tag listing: Pass
 data:
   Artifact: Pass

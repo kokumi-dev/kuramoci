@@ -248,6 +248,21 @@ pub fn push_image(kuramoci: &Kuramoci, repository: &str, media_type: &str, seed:
     .expect("serialize the manifest")
 }
 
+/// An image index of `media_type` that lists `manifests`, each with its
+/// media type.
+pub fn index(media_type: &str, manifests: &[(&str, &[u8])]) -> Vec<u8> {
+    let manifests: Vec<Value> = manifests
+        .iter()
+        .map(|(media_type, manifest)| descriptor(media_type, manifest))
+        .collect();
+    serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": media_type,
+        "manifests": manifests,
+    }))
+    .expect("serialize the index")
+}
+
 pub fn descriptor(media_type: &str, content: &[u8]) -> Value {
     json!({
         "mediaType": media_type,
@@ -342,6 +357,19 @@ pub fn header<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
         .map_or("", |value| value.to_str().expect("a visible ASCII value"))
 }
 
+pub const MANIFEST_UNKNOWN: (&str, &str) = ("MANIFEST_UNKNOWN", "manifest unknown to registry");
+pub const BLOB_UNKNOWN: (&str, &str) = ("BLOB_UNKNOWN", "blob unknown to registry");
+
+/// With GET and HEAD: both answer 404, the GET with the error `code`.
+pub fn assert_unknown(kuramoci: &Kuramoci, path: &str, (code, message): (&str, &str)) {
+    let get = send(kuramoci, "GET", path, &[]);
+    assert_eq!(get.status(), 404, "{path}");
+    assert_eq!(get.body(), error(code, message).as_bytes(), "{path}");
+    let head = send(kuramoci, "HEAD", path, &[]);
+    assert_eq!(head.status(), 404, "{path}");
+    assert_eq!(head.body(), b"", "{path}");
+}
+
 pub fn database(data_dir: &Path) -> Connection {
     Connection::open(data_dir.join("kuramoci.db")).expect("open the database")
 }
@@ -357,6 +385,24 @@ pub fn repositories(data_dir: &Path) -> Vec<String> {
         .expect("query the repositories")
         .collect::<Result<_, _>>()
         .expect("read the repositories")
+}
+
+/// The kind and digest of each reference of a manifest of `repository`.
+pub fn references_of(data_dir: &Path, repository: &str, manifest: &str) -> Vec<(String, String)> {
+    let database = database(data_dir);
+    let mut select = database
+        .prepare(
+            "SELECT refs.kind, refs.digest FROM manifest_references AS refs
+             JOIN repositories ON repositories.id = refs.repository_id
+             WHERE repositories.name = ?1 AND refs.manifest = ?2
+             ORDER BY refs.kind, refs.digest",
+        )
+        .expect("prepare a query");
+    select
+        .query_map([repository, manifest], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query the references")
+        .collect::<Result<_, _>>()
+        .expect("read the references")
 }
 
 pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {

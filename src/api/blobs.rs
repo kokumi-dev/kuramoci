@@ -8,7 +8,7 @@ use super::body::SizedBody;
 use super::range::Range;
 use super::{Api, Body, Error, RequestBody, empty, full, header_value, internal};
 use crate::reference::{Digest, Name};
-use crate::storage::BlobReader;
+use crate::storage::{BlobDelete, BlobReader};
 
 pub const DOCKER_CONTENT_DIGEST: HeaderName = HeaderName::from_static("docker-content-digest");
 
@@ -72,6 +72,22 @@ pub async fn get(
             response
         }
     })
+}
+
+/// "Deleting Blobs", as ADR 4, points 4 and 5, decide: 202 once the removal is
+/// committed, 404 where a `GET` answers 404, and 405 while a manifest of the
+/// repository references the blob.
+pub async fn delete(api: &Api, name: &Name, digest: &Digest) -> Result<Response<Body>, Error> {
+    match api
+        .store
+        .delete_blob(name, digest)
+        .await
+        .map_err(internal)?
+    {
+        BlobDelete::Deleted => Ok(empty(StatusCode::ACCEPTED)),
+        BlobDelete::Unknown => Err(Error::BlobUnknown),
+        BlobDelete::Referenced => Err(Error::BlobReferenced),
+    }
 }
 
 fn blob(status: StatusCode, body: impl Into<Body>) -> Response<Body> {

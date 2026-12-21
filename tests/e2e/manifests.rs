@@ -4,16 +4,16 @@
 
 use std::io::Write as _;
 use std::net::TcpStream;
-use std::path::Path;
 use std::thread;
 
 use serde_json::{Map, Value, json};
 use ureq::http::Response;
 
 use crate::support::{
-    CONFIG, DOCKER_MANIFEST, Kuramoci, LARGEST_MANIFEST, LAYER, NAME, OCI_INDEX, OCI_MANIFEST,
-    TIMEOUT, assert_blob_unknown, database, descriptor, error, header, push_blob, push_image, put,
-    read_status_line, repositories, send, send_part, sha256, sha512, uploads, wait_until,
+    CONFIG, DOCKER_MANIFEST, Kuramoci, LARGEST_MANIFEST, LAYER, MANIFEST_UNKNOWN, NAME, OCI_INDEX,
+    OCI_MANIFEST, TIMEOUT, assert_blob_unknown, assert_unknown, database, descriptor, error,
+    header, index, push_blob, push_image, put, read_status_line, references_of, repositories, send,
+    send_part, sha256, sha512, uploads, wait_until,
 };
 
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
@@ -123,7 +123,7 @@ fn keeps_the_type_of_a_manifest_without_the_field() {
     }
     assert_pulls(&kuramoci, "a", &digest, OCI_MANIFEST, &manifest);
     let references = [("blob".to_owned(), config_digest)];
-    assert_eq!(references_of(data_dir.path(), &digest), references);
+    assert_eq!(references_of(data_dir.path(), "a", &digest), references);
     let get = send(&kuramoci, "GET", "/v2/a/manifests/latest", &[]);
     assert_eq!(get.status(), 404);
 
@@ -314,12 +314,15 @@ fn pushes_an_index_before_some_of_its_platforms() {
             ("manifest".to_owned(), arm64_digest.clone()),
         ];
         references.sort();
-        assert_eq!(references_of(data_dir.path(), &sha256(&index)), references);
+        assert_eq!(
+            references_of(data_dir.path(), name, &sha256(&index)),
+            references
+        );
 
         assert_pulls(&kuramoci, name, "latest", index_type, &index);
         assert_pulls(&kuramoci, name, &amd64_digest, image_type, &amd64);
         let arm64_path = format!("/v2/{name}/manifests/{arm64_digest}");
-        assert_manifest_unknown(&kuramoci, &arm64_path);
+        assert_unknown(&kuramoci, &arm64_path, MANIFEST_UNKNOWN);
 
         let put_arm64 = put(&kuramoci, name, &arm64_digest, Some(image_type), &arm64);
         assert_blob_unknown(&put_arm64);
@@ -327,7 +330,10 @@ fn pushes_an_index_before_some_of_its_platforms() {
         let put_arm64 = put(&kuramoci, name, &arm64_digest, Some(image_type), &arm64);
         assert_created(&put_arm64, name, &arm64_digest);
         assert_pulls(&kuramoci, name, &arm64_digest, image_type, &arm64);
-        assert_eq!(references_of(data_dir.path(), &sha256(&index)), references);
+        assert_eq!(
+            references_of(data_dir.path(), name, &sha256(&index)),
+            references
+        );
     }
 }
 
@@ -363,9 +369,13 @@ fn pushes_nested_indexes_without_what_they_list() {
         ("manifest".to_owned(), sha256(unknown.1)),
     ];
     references.sort();
-    assert_eq!(references_of(data_dir.path(), &sha256(&outer)), references);
+    assert_eq!(
+        references_of(data_dir.path(), "a", &sha256(&outer)),
+        references
+    );
     for manifest in [&oci, &docker] {
-        assert_manifest_unknown(&kuramoci, &format!("/v2/a/manifests/{}", sha256(manifest)));
+        let path = format!("/v2/a/manifests/{}", sha256(manifest));
+        assert_unknown(&kuramoci, &path, MANIFEST_UNKNOWN);
     }
 }
 
@@ -410,7 +420,7 @@ fn needs_neither_layers_that_clients_do_not_push_nor_the_subject() {
     let digest = sha256(&manifest);
     let put = put(&kuramoci, "a", "latest", Some(OCI_MANIFEST), &manifest);
     assert_created(&put, "a", &digest);
-    assert_eq!(references_of(data_dir.path(), &digest).len(), 5);
+    assert_eq!(references_of(data_dir.path(), "a", &digest).len(), 5);
 }
 
 /// "Bad Digest Image" of the conformance suite adds whitespace.
@@ -543,7 +553,7 @@ fn answers_404_for_manifests_the_repository_does_not_hold() {
         "/v2/b/manifests/latest".to_owned(),
         format!("/v2/b/manifests/{}", sha256(&image)),
     ] {
-        assert_manifest_unknown(&kuramoci, &path);
+        assert_unknown(&kuramoci, &path, MANIFEST_UNKNOWN);
     }
 }
 
@@ -576,19 +586,6 @@ fn keeps_manifests_and_tags_across_a_restart() {
     for reference in ["latest", &sha256(&image)] {
         assert_pulls(&kuramoci, "a", reference, OCI_MANIFEST, &image);
     }
-}
-
-fn index(media_type: &str, manifests: &[(&str, &[u8])]) -> Vec<u8> {
-    let manifests: Vec<Value> = manifests
-        .iter()
-        .map(|(media_type, manifest)| descriptor(media_type, manifest))
-        .collect();
-    serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": media_type,
-        "manifests": manifests,
-    }))
-    .expect("serialize the index")
 }
 
 fn changed(manifest: &[u8], change: impl FnOnce(&mut Map<String, Value>)) -> Vec<u8> {
@@ -642,31 +639,4 @@ fn assert_pulls(
         };
         assert_eq!(digest, expected, "{method} {path}");
     }
-}
-
-/// With GET and HEAD.
-fn assert_manifest_unknown(kuramoci: &Kuramoci, path: &str) {
-    let get = send(kuramoci, "GET", path, &[]);
-    assert_eq!(get.status(), 404, "{path}");
-    let manifest_unknown = error("MANIFEST_UNKNOWN", "manifest unknown to registry");
-    assert_eq!(get.body(), manifest_unknown.as_bytes(), "{path}");
-    let head = send(kuramoci, "HEAD", path, &[]);
-    assert_eq!(head.status(), 404, "{path}");
-    assert_eq!(head.body(), b"", "{path}");
-}
-
-/// The kind and digest of each reference of a manifest.
-fn references_of(data_dir: &Path, manifest: &str) -> Vec<(String, String)> {
-    let database = database(data_dir);
-    let mut select = database
-        .prepare(
-            "SELECT kind, digest FROM manifest_references WHERE manifest = ?1
-             ORDER BY kind, digest",
-        )
-        .expect("prepare a query");
-    select
-        .query_map([manifest], |row| Ok((row.get(0)?, row.get(1)?)))
-        .expect("query the references")
-        .collect::<Result<_, _>>()
-        .expect("read the references")
 }

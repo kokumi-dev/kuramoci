@@ -5,6 +5,7 @@ mod api;
 mod blobs;
 mod cli;
 mod damaged;
+mod deletes;
 mod manifests;
 // Reads the memory and socket queues of `kuramoci` from /proc.
 #[cfg(target_os = "linux")]

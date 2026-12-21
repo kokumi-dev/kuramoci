@@ -1,6 +1,6 @@
 //! Manifests, their references, subjects and tags. "Pushing Manifests",
-//! "Pushing Manifests with Subject" and "Pulling manifests", ADR 1, points 1
-//! and 4, and ADR 3.
+//! "Pushing Manifests with Subject", "Pulling manifests" and "Deleting
+//! Manifests", ADR 1, points 1 and 4, ADR 3 and ADR 4, point 3.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -140,6 +140,44 @@ impl Store {
                 drop(blob);
                 transaction.commit()?;
                 Ok(Some(Bytes::from(data)))
+            })
+            .await
+    }
+
+    /// Removes the manifest, its references and every tag that points to it,
+    /// in one transaction (ADR 4, point 3). Returns whether the repository
+    /// held the manifest.
+    ///
+    /// The references of an index that lists the manifest name its digest,
+    /// not its row, so they stay: the index stays and lacks the manifest, as
+    /// if it had been pushed without it (ADR 3), and a push of the manifest
+    /// makes it reachable through the index again. The referrers of the
+    /// manifest name it as their subject by digest too, and stay as well.
+    pub async fn delete_manifest(&self, name: &Name, digest: &Digest) -> Result<bool, Error> {
+        let (name, digest) = (name.clone(), digest.clone());
+        self.0
+            .database
+            .write(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let key = (name.as_str(), digest.as_str());
+                // The foreign key of `tags` has no cascade, and refuses to
+                // remove a manifest that a tag points to.
+                transaction.execute(
+                    "DELETE FROM tags
+                     WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
+                         AND manifest = ?2",
+                    key,
+                )?;
+                // Its references go with it, by `ON DELETE CASCADE`.
+                let deleted = transaction.execute(
+                    "DELETE FROM manifests
+                     WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
+                         AND digest = ?2",
+                    key,
+                )?;
+                transaction.commit()?;
+                Ok(deleted > 0)
             })
             .await
     }
@@ -310,8 +348,8 @@ fn store(
 /// type, with other references. A push may not change the type of a manifest
 /// that the repository holds (`stored`), so that its tags keep serving what
 /// they served. The check of the references runs in the transaction that
-/// stores the manifest, so that garbage collection cannot remove one in
-/// between (ADR 2, point 3).
+/// stores the manifest, so that neither garbage collection nor a blob delete
+/// can remove one in between (ADR 2, point 3, and ADR 4, point 4).
 fn refusal(
     transaction: &Transaction<'_>,
     repository: i64,
