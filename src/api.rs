@@ -17,11 +17,12 @@ use std::time::Duration;
 
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode};
 
 use crate::storage::{PushError, Store};
+pub use body::RequestBody;
 use error::Error;
 use route::Route;
 
@@ -47,14 +48,14 @@ impl Api {
     /// hyper drops the future of a request whose client disconnects, so the
     /// request is answered on a task of its own: a push must not stop
     /// between two of its steps (ADR 1, point 3).
-    pub async fn handle(self, request: Request<Incoming>) -> Response<Body> {
+    pub async fn handle(self, request: Request<RequestBody>) -> Response<Body> {
         tokio::spawn(async move { self.answer(request).await })
             .await
             // The panic hook has reported the panic.
             .unwrap_or_else(|_| Error::Internal.into_response())
     }
 
-    async fn answer(&self, request: Request<Incoming>) -> Response<Body> {
+    async fn answer(&self, request: Request<RequestBody>) -> Response<Body> {
         match Route::parse(request.uri().path()) {
             Ok(Some(route)) => self
                 .dispatch(route, request)
@@ -70,7 +71,7 @@ impl Api {
     async fn dispatch(
         &self,
         route: Route,
-        request: Request<Incoming>,
+        request: Request<RequestBody>,
     ) -> Result<Response<Body>, Error> {
         match route {
             Route::Base => match *request.method() {
@@ -119,14 +120,17 @@ impl Api {
 /// header timeout ends once the headers are in, so a body that stops arriving
 /// needs a timeout of its own.
 async fn next_data(
-    body: &mut Incoming,
+    body: &mut RequestBody,
     timeout: Duration,
     broken: Error,
 ) -> Result<Option<Bytes>, Error> {
     loop {
         let frame = tokio::time::timeout(timeout, body.frame())
             .await
-            .map_err(|_| Error::RequestTimeout)?;
+            .map_err(|_| {
+                body.stall();
+                Error::RequestTimeout
+            })?;
         match frame {
             None => return Ok(None),
             Some(Err(_)) => return Err(broken),

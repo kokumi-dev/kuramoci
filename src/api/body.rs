@@ -1,9 +1,11 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use http_body_util::BodyExt;
-use hyper::body::{Bytes, Frame, SizeHint};
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{CONTENT_LENGTH, HeaderValue};
 use hyper::{Method, Response};
 
@@ -102,5 +104,65 @@ impl hyper::body::Body for SizedBody {
 
     fn size_hint(&self) -> SizeHint {
         SizeHint::with_exact(self.len)
+    }
+}
+
+/// The body of a request, which sets `unread` if it is dropped before its end
+/// while it is still arriving: the connection then still carries the rest of
+/// it.
+pub struct RequestBody {
+    incoming: Incoming,
+    /// hyper's `is_end_stream` stays `false` for a chunked body that has
+    /// ended.
+    ended: bool,
+    stalled: bool,
+    unread: Arc<AtomicBool>,
+}
+
+impl RequestBody {
+    pub fn new(incoming: Incoming, unread: Arc<AtomicBool>) -> Self {
+        Self {
+            incoming,
+            ended: false,
+            stalled: false,
+            unread,
+        }
+    }
+
+    /// Marks a body that stopped arriving for longer than the timeout. Its
+    /// client has stopped sending, so the connection closes without waiting
+    /// for the rest.
+    pub fn stall(&mut self) {
+        self.stalled = true;
+    }
+}
+
+impl hyper::body::Body for RequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let frame = ready!(Pin::new(&mut self.incoming).poll_frame(cx));
+        self.ended |= frame.is_none();
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended || self.incoming.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.incoming.size_hint()
+    }
+}
+
+impl Drop for RequestBody {
+    fn drop(&mut self) {
+        if !self.stalled && !hyper::body::Body::is_end_stream(self) {
+            self.unread.store(true, Ordering::Relaxed);
+        }
     }
 }

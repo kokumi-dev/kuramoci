@@ -1,12 +1,11 @@
 use std::io;
 use std::sync::Arc;
 
-use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderName, HeaderValue, LINK};
 use hyper::{Request, Response};
 
 use super::body::SizedBody;
-use super::{Api, Body, Error, header_value, internal, query};
+use super::{Api, Body, Error, RequestBody, header_value, internal, query};
 use crate::manifest::MediaType;
 use crate::reference::{Digest, Name};
 use crate::storage::ReferrerPage;
@@ -23,7 +22,7 @@ pub async fn list(
     api: &Api,
     name: &Name,
     subject: &Digest,
-    request: &Request<Incoming>,
+    request: &Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let query = request.uri().query();
     let artifact_type = non_empty(query, "artifactType");

@@ -1,12 +1,14 @@
 use std::time::Duration;
 
-use hyper::body::{Body as _, Incoming};
+use hyper::body::Body as _;
 use hyper::header::{CONTENT_RANGE, HeaderMap, HeaderValue, LOCATION, RANGE};
 use hyper::{Request, Response, StatusCode};
 
 use super::blobs::DOCKER_CONTENT_DIGEST;
 use super::range::position;
-use super::{Api, Body, Error, empty, header_value, internal, next_data, push_error, query};
+use super::{
+    Api, Body, Error, RequestBody, empty, header_value, internal, next_data, push_error, query,
+};
 use crate::reference::{Digest, Name, UploadId};
 use crate::storage::{BlobWriter, Chunk};
 
@@ -17,7 +19,7 @@ use crate::storage::{BlobWriter, Chunk};
 pub async fn start(
     api: &Api,
     name: &Name,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let query = request.uri().query();
     if let Some(digest) = query::get(query, "mount") {
@@ -89,7 +91,7 @@ pub async fn append(
     api: &Api,
     name: &Name,
     id: &UploadId,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let (range, body) = range_and_body(request)?;
     let mut chunk = api
@@ -108,7 +110,7 @@ pub async fn finish(
     api: &Api,
     name: &Name,
     id: &UploadId,
-    request: Request<Incoming>,
+    request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
     let digest = query::get(request.uri().query(), "digest")
         .and_then(|digest| Digest::parse(&digest))
@@ -143,7 +145,7 @@ pub async fn finish(
 /// session's new offset.
 async fn receive_chunk(
     chunk: &mut Chunk,
-    mut body: Incoming,
+    mut body: RequestBody,
     timeout: Duration,
 ) -> Result<u64, Error> {
     let received: Result<(), Error> = async {
@@ -158,7 +160,7 @@ async fn receive_chunk(
     offset
 }
 
-async fn push(mut writer: BlobWriter, body: Incoming, timeout: Duration) -> Result<(), Error> {
+async fn push(mut writer: BlobWriter, body: RequestBody, timeout: Duration) -> Result<(), Error> {
     if let Err(err) = receive(&mut writer, body, timeout).await {
         writer.abandon().await;
         return Err(err);
@@ -168,7 +170,7 @@ async fn push(mut writer: BlobWriter, body: Incoming, timeout: Duration) -> Resu
 
 async fn receive(
     writer: &mut BlobWriter,
-    mut body: Incoming,
+    mut body: RequestBody,
     timeout: Duration,
 ) -> Result<(), Error> {
     while let Some(data) = next_data(&mut body, timeout, Error::UploadInvalid).await? {
@@ -215,7 +217,9 @@ impl ChunkRange {
 /// "Pushing a blob in chunks" gives a chunk both `Content-Range` and
 /// `Content-Length`. hyper reads exactly `Content-Length` bytes, so a chunk of
 /// another length is refused before its body is read.
-fn range_and_body(request: Request<Incoming>) -> Result<(Option<ChunkRange>, Incoming), Error> {
+fn range_and_body(
+    request: Request<RequestBody>,
+) -> Result<(Option<ChunkRange>, RequestBody), Error> {
     let range = ChunkRange::requested(request.headers())?;
     let body = request.into_body();
     match range {
