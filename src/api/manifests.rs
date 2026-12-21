@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use hyper::body::Body as _;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, LOCATION};
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 
 use super::blobs::DOCKER_CONTENT_DIGEST;
 use super::body::SizedBody;
@@ -14,7 +14,9 @@ use crate::storage::{ManifestWriter, StoredManifest};
 
 /// "Pulling manifests" and "Checking if content exists in the registry".
 /// Kuramoci serves a manifest as it was pushed, whatever the `Accept` header
-/// asks for: the spec's "Content Negotiation" is still a TODO.
+/// asks for: the spec's "Content Negotiation" is still a TODO. A `HEAD` that
+/// finds the manifest confirms it, so that garbage collection keeps it for a
+/// grace period (ADR 2, point 1).
 pub async fn get(
     api: &Api,
     name: &Name,
@@ -27,6 +29,9 @@ pub async fn get(
         .await
         .map_err(internal)?
         .ok_or(Error::ManifestUnknown)?;
+    if request.method() == Method::HEAD {
+        api.store.confirm_manifest(name, &manifest.digest);
+    }
     let mut response = content_body(api, name, &manifest).into_response(request.method());
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, header_value(&manifest.media_type)?);

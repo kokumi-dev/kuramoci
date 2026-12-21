@@ -18,6 +18,8 @@ Options:
       --header-timeout <SECONDS>  Time a client has to send request headers [default: 30]
       --body-timeout <SECONDS>    Time a body may pause, or go on after its answer [default: 30]
       --upload-timeout <SECONDS>  Time an upload may go unused before it is deleted [default: 86400]
+      --grace-period <SECONDS>    Time a push, mount, HEAD or untag keeps content [default: 21600]
+      --gc-interval <SECONDS>     Time between garbage collections [default: 3600]
       --max-connections <NUMBER>  Connections served at once, others wait [default: 256]
   -h, --help                      Print this help
 ";
@@ -40,6 +42,12 @@ pub struct Config {
     /// still arriving after its answer.
     pub body_timeout: Duration,
     pub upload_timeout: Duration,
+    /// How long garbage collection keeps content that a repository received,
+    /// mounted or confirmed, or a manifest that lost a tag, even if nothing
+    /// keeps it (ADR 2, point 1, and ADR 5, point 2). Also how long it removes
+    /// nothing after a start (ADR 2, point 2).
+    pub grace_period: Duration,
+    pub gc_interval: Duration,
     pub max_connections: usize,
 }
 
@@ -55,6 +63,14 @@ impl Default for Config {
             // A day: long enough to resume after an outage, short enough that
             // abandoned uploads give their space back.
             upload_timeout: Duration::from_hours(24),
+            // Has to outlast the slowest push of one image (ADR 2,
+            // "Consequences").
+            grace_period: Duration::from_hours(6),
+            // Garbage goes at most an interval and the time of a run after its
+            // grace period ends, and each run reads every blob and manifest
+            // row: an hour adds a sixth to the default grace period, plus the
+            // time of a run, with six runs in it.
+            gc_interval: Duration::from_hours(1),
             // Leaves file descriptors for storage below the common limit of 1024.
             max_connections: 256,
         }
@@ -94,6 +110,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
                 // back.
                 config.upload_timeout =
                     seconds(&mut args, "--upload-timeout", 604_800, "1 to 604800")?;
+            }
+            // A week at most, so that what no root reaches gives its space
+            // back, also on a site that restarts now and then: nothing is
+            // removed for a grace period after a start.
+            Some("--grace-period") => {
+                config.grace_period = seconds(&mut args, "--grace-period", 604_800, "1 to 604800")?;
+            }
+            // A day at most, so that garbage goes within a day of its grace
+            // period.
+            Some("--gc-interval") => {
+                config.gc_interval = seconds(&mut args, "--gc-interval", 86_400, "1 to 86400")?;
             }
             // tokio's semaphore panics above `MAX_PERMITS`.
             Some("--max-connections") => {
@@ -210,6 +237,10 @@ mod tests {
             "1",
             "--upload-timeout",
             "604800",
+            "--grace-period",
+            "604800",
+            "--gc-interval",
+            "86400",
             "--max-connections",
             "1",
         ];
@@ -219,6 +250,8 @@ mod tests {
             header_timeout: Duration::from_secs(3600),
             body_timeout: Duration::from_secs(1),
             upload_timeout: Duration::from_hours(168),
+            grace_period: Duration::from_hours(168),
+            gc_interval: Duration::from_hours(24),
             max_connections: 1,
         };
         assert_eq!(parse_args(&args), Ok(Command::Run(expected)));
@@ -234,6 +267,10 @@ mod tests {
             ["--body-timeout", "0"],
             ["--upload-timeout", "0"],
             ["--upload-timeout", "604801"],
+            ["--grace-period", "0"],
+            ["--grace-period", "604801"],
+            ["--gc-interval", "0"],
+            ["--gc-interval", "86401"],
             ["--max-connections", "0"],
         ] {
             let result = parse_args(&args);

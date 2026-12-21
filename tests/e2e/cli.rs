@@ -20,6 +20,8 @@ fn help_lists_the_options() {
         "--header-timeout",
         "--body-timeout",
         "--upload-timeout",
+        "--grace-period",
+        "--gc-interval",
         "--max-connections",
     ] {
         assert!(stdout.contains(option), "{option} missing in {stdout}");

@@ -1,17 +1,16 @@
 //! "Deleting tags", "Deleting Manifests" and "Deleting Blobs", as ADR 4
 //! decides.
 
-use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use ureq::http::Response;
 
 use crate::support::{
     BLOB_UNKNOWN, Kuramoci, LAYER, MANIFEST_UNKNOWN, NAME, OCI_INDEX, OCI_MANIFEST,
-    assert_blob_unknown, assert_unknown, content, database, descriptor, error, header, index,
-    mount, push_blob, push_image, put, references_of, send, send_body, sha256, start_upload,
+    assert_accepted, assert_blob_unknown, assert_unknown, blob_file, content, database, delete,
+    descriptor, error, header, index, mount, push_blob, push_image, put, references_of, send,
+    send_body, sha256, start_upload,
 };
 
 /// The manifest stays, with its other tags, and so does a tag of the same
@@ -362,24 +361,9 @@ fn a_blob_delete_keeps_the_file_of_a_concurrent_push_or_mount() {
     }
 }
 
-fn delete(kuramoci: &Kuramoci, path: &str) -> Response<Vec<u8>> {
-    send(kuramoci, "DELETE", path, &[])
-}
-
-/// "Upon success, the registry MUST respond with a `202 Accepted` code."
-fn assert_accepted(response: &Response<Vec<u8>>) {
-    let body = String::from_utf8_lossy(response.body());
-    assert_eq!(response.status(), 202, "{body}");
-    assert_eq!(body, "");
-}
-
 fn tags(kuramoci: &Kuramoci, repository: &str) -> Vec<String> {
     let list = send(kuramoci, "GET", &format!("/v2/{repository}/tags/list"), &[]);
     assert_eq!(list.status(), 200);
     let list: Value = serde_json::from_slice(list.body()).expect("a JSON body");
     serde_json::from_value(list["tags"].clone()).expect("a list of tags")
-}
-
-fn blob_file(data_dir: &Path, digest: &str) -> PathBuf {
-    data_dir.join("blobs").join(digest.replace(':', "/"))
 }

@@ -38,8 +38,9 @@ fn run(config: &Config) -> Result<ExitCode, Box<dyn Error>> {
     let data_dir = DataDir::open(&config.data_dir)?;
     if let Some(database) = data_dir.foreign_database() {
         report(&format!(
-            "{} does not belong to its data directory, so files a crash left behind stay; \
-             to clean up again, restore its own database or start in an empty directory",
+            "{} does not belong to its data directory, so no blob file is deleted, and files \
+             and upload sessions stay as a crash left them; to clean up again, restore its own \
+             database or start in an empty directory",
             database.display()
         ));
     }
@@ -49,6 +50,11 @@ fn run(config: &Config) -> Result<ExitCode, Box<dyn Error>> {
     let exit = runtime.block_on(async {
         let store = data_dir.store();
         tokio::spawn(store.clone().expire_uploads(config.upload_timeout));
+        tokio::spawn(
+            store
+                .clone()
+                .collect_garbage(config.grace_period, config.gc_interval),
+        );
         let api = Api::new(store, config.body_timeout);
         let server = Server::bind(config, api).await?;
         // Before the address is printed: whoever reads it may send a signal.

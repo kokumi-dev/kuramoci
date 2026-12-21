@@ -14,6 +14,7 @@ use hyper::body::Bytes;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest as _, Sha256, Sha512};
 
+use super::garbage::{Kind, RecentRoots};
 use super::uploads::{Batched, Chunk, SessionLock, cut_back};
 use super::{
     BLOBS, Error, PushError, Store, blocking, create_dir, create_repository, discard, sync_dir,
@@ -147,6 +148,7 @@ impl Store {
         from: &Name,
     ) -> Result<bool, Error> {
         let (name, digest, from) = (name.clone(), digest.clone(), from.clone());
+        let recent = Arc::clone(&self.0.recent);
         self.0
             .database
             .write(move |connection| {
@@ -167,6 +169,7 @@ impl Store {
                 let mounted = size(&transaction, &from, &digest)?.is_some()
                     && !is_damaged(&transaction, &digest)?;
                 if mounted {
+                    recent.record(&name, Kind::Blob, digest.as_str());
                     transaction.commit()?;
                 } else {
                     transaction.rollback()?;
@@ -178,24 +181,31 @@ impl Store {
 
     /// "Deleting Blobs", as ADR 4, point 4, decides: the repository's row is
     /// removed only if no manifest of the repository references the blob, see
-    /// `delete_row`. The file stays while another repository's row names it.
-    /// Otherwise it is deleted after the commit, under the digest lock, unless
-    /// a push has named it again in between (ADR 2, point 4). A mount cannot,
-    /// since it needs a row of the digest. This returns after that step, as a
-    /// blob delete frees the file at once if no other repository holds it
-    /// (ADR 4, "Consequences").
+    /// `delete_row`, and then the file as `delete_blob_file` describes. This
+    /// returns after that step, as a blob delete frees the file at once if no
+    /// other repository holds it (ADR 4, "Consequences").
     pub async fn delete_blob(&self, name: &Name, digest: &Digest) -> Result<BlobDelete, Error> {
         let (row_name, row_digest) = (name.clone(), digest.clone());
+        let recent = Arc::clone(&self.0.recent);
         let deleted = self
             .0
             .database
-            .write(move |connection| delete_row(connection, &row_name, &row_digest))
+            .write(move |connection| delete_row(connection, &recent, &row_name, &row_digest))
             .await?;
         if deleted == BlobDelete::Deleted {
-            let _lock = self.0.publishing.lock(digest.clone()).await;
-            self.remove_unnamed_blob(digest).await;
+            self.delete_blob_file(digest).await;
         }
         Ok(deleted)
+    }
+
+    /// After the commit that removed a row of the digest. The file stays while
+    /// another repository's row names it, or while the database is foreign,
+    /// see `remove_unnamed_blob`. Otherwise it is deleted, under the digest
+    /// lock, unless a push has named it again in between (ADR 2, point 4). A
+    /// mount cannot, since it needs a row of the digest.
+    pub(super) async fn delete_blob_file(&self, digest: &Digest) {
+        let _lock = self.0.publishing.lock(digest.clone()).await;
+        self.remove_unnamed_blob(digest).await;
     }
 
     /// "Single POST": no row names the upload file.
@@ -281,8 +291,14 @@ impl Store {
         Ok(BlobWriter::new(self, name, digest, upload, content))
     }
 
-    /// Only under the digest lock, ADR 1, point 3.
+    /// Deletes the file unless a row names it. Only under the digest lock,
+    /// ADR 1, point 3, which also says that a missing, new or foreign database
+    /// never deletes blobs: a row of the directory's own database may name the
+    /// file, and the next start with that database deletes it if none does.
     async fn remove_unnamed_blob(&self, digest: &Digest) {
+        if self.0.foreign_database.is_some() {
+            return;
+        }
         let row = digest.clone();
         let named = self
             .0
@@ -341,7 +357,8 @@ pub enum BlobDelete {
 /// Removes the repository's row of the blob unless a manifest of the
 /// repository references it. The check and the removal share one
 /// `BEGIN IMMEDIATE` transaction, so a manifest push that commits after it
-/// finds the blob missing and fails (ADR 1, point 4).
+/// finds the blob missing and fails (ADR 1, point 4). Once a removal has
+/// committed, it forgets the blob's recent root.
 ///
 /// Only references of kind `blob`, from a config or a layer, count. An index
 /// records every entry of its `manifests` as a reference of kind `manifest`,
@@ -350,6 +367,7 @@ pub enum BlobDelete {
 /// not hold (ADR 3, point 1), not a blob that a manifest needs.
 fn delete_row(
     connection: &mut Connection,
+    recent: &RecentRoots,
     name: &Name,
     digest: &Digest,
 ) -> rusqlite::Result<BlobDelete> {
@@ -375,6 +393,9 @@ fn delete_row(
         BlobDelete::Deleted
     };
     transaction.commit()?;
+    if deleted == BlobDelete::Deleted {
+        recent.forget(name, Kind::Blob, digest.as_str());
+    }
     Ok(deleted)
 }
 
@@ -707,6 +728,7 @@ impl BlobWriter {
             Upload::Session { id, .. } => Some(id.clone()),
             Upload::Temporary(_) => None,
         };
+        let recent = Arc::clone(&self.store.0.recent);
         self.store
             .0
             .database
@@ -727,6 +749,7 @@ impl BlobWriter {
                 if let Some(id) = session {
                     transaction.execute("DELETE FROM uploads WHERE id = ?1", [id.as_str()])?;
                 }
+                recent.record(&name, Kind::Blob, digest.as_str());
                 transaction.commit()
             })
             .await

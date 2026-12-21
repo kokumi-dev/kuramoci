@@ -2,13 +2,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256, Sha512};
 use tempfile::TempDir;
 use ureq::http::{Request, Response};
@@ -231,14 +231,22 @@ pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 pub const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
+/// The config of an artifact without one, "Guidance for an Empty Descriptor"
+/// of the Image Spec.
+pub const EMPTY: &str = "application/vnd.oci.empty.v1+json";
 
-/// Pushes a config and a layer that `seed` tells apart, and returns an image
-/// manifest of `media_type` that references them.
+/// Pushes the config and the layer of `image` and returns the manifest.
 pub fn push_image(kuramoci: &Kuramoci, repository: &str, media_type: &str, seed: &str) -> Vec<u8> {
-    let config = format!(r#"{{"seed":"{seed}"}}"#).into_bytes();
-    let layer = format!("layer {seed}").into_bytes();
-    push_blob(kuramoci, repository, &config);
-    push_blob(kuramoci, repository, &layer);
+    for blob in image_blobs(seed) {
+        push_blob(kuramoci, repository, &blob);
+    }
+    image(media_type, seed)
+}
+
+/// An image manifest of `media_type` that references the config and the
+/// layer of `image_blobs`.
+pub fn image(media_type: &str, seed: &str) -> Vec<u8> {
+    let [config, layer] = image_blobs(seed);
     serde_json::to_vec(&json!({
         "schemaVersion": 2,
         "mediaType": media_type,
@@ -246,6 +254,14 @@ pub fn push_image(kuramoci: &Kuramoci, repository: &str, media_type: &str, seed:
         "layers": [descriptor(LAYER, &layer)],
     }))
     .expect("serialize the manifest")
+}
+
+/// A config and a layer that `seed` tells apart.
+pub fn image_blobs(seed: &str) -> [Vec<u8>; 2] {
+    [
+        format!(r#"{{"seed":"{seed}"}}"#).into_bytes(),
+        format!("layer {seed}").into_bytes(),
+    ]
 }
 
 /// An image index of `media_type` that lists `manifests`, each with its
@@ -261,6 +277,35 @@ pub fn index(media_type: &str, manifests: &[(&str, &[u8])]) -> Vec<u8> {
         "manifests": manifests,
     }))
     .expect("serialize the index")
+}
+
+/// A manifest of `media_type` with `subject`, the empty config or no
+/// manifests, and `fields`.
+pub fn referrer(media_type: &str, subject: &str, fields: Value) -> Vec<u8> {
+    let base = json!({
+        "schemaVersion": 2,
+        "mediaType": media_type,
+        "subject": { "mediaType": OCI_MANIFEST, "digest": subject, "size": 1 },
+    });
+    let parts = if media_type == OCI_INDEX {
+        json!({ "manifests": [] })
+    } else {
+        json!({ "config": { "mediaType": EMPTY, "digest": sha256(b"{}"), "size": 2 }, "layers": [] })
+    };
+    with(
+        &with(&serde_json::to_vec(&base).expect("serialize"), parts),
+        fields,
+    )
+}
+
+/// `manifest` with the properties of `fields` added or replaced.
+pub fn with(manifest: &[u8], fields: Value) -> Vec<u8> {
+    let mut manifest: Map<String, Value> = serde_json::from_slice(manifest).expect("an object");
+    let Value::Object(fields) = fields else {
+        panic!("not an object: {fields}");
+    };
+    manifest.extend(fields);
+    serde_json::to_vec(&manifest).expect("serialize the manifest")
 }
 
 pub fn descriptor(media_type: &str, content: &[u8]) -> Value {
@@ -310,6 +355,17 @@ pub fn assert_blob_unknown(put: &Response<Vec<u8>>) {
         "manifest references a manifest or blob unknown to registry",
     );
     assert_eq!(put.body(), blob_unknown.as_bytes());
+}
+
+pub fn delete(kuramoci: &Kuramoci, path: &str) -> Response<Vec<u8>> {
+    send(kuramoci, "DELETE", path, &[])
+}
+
+/// "Upon success, the registry MUST respond with a `202 Accepted` code."
+pub fn assert_accepted(response: &Response<Vec<u8>>) {
+    let body = String::from_utf8_lossy(response.body());
+    assert_eq!(response.status(), 202, "{body}");
+    assert_eq!(body, "");
 }
 
 pub fn send_body(kuramoci: &Kuramoci, method: &str, path: &str, body: &[u8]) -> Response<Vec<u8>> {
@@ -368,6 +424,10 @@ pub fn assert_unknown(kuramoci: &Kuramoci, path: &str, (code, message): (&str, &
     let head = send(kuramoci, "HEAD", path, &[]);
     assert_eq!(head.status(), 404, "{path}");
     assert_eq!(head.body(), b"", "{path}");
+}
+
+pub fn blob_file(data_dir: &Path, digest: &str) -> PathBuf {
+    data_dir.join("blobs").join(digest.replace(':', "/"))
 }
 
 pub fn database(data_dir: &Path) -> Connection {

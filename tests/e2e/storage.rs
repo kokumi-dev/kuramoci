@@ -294,6 +294,25 @@ fn a_foreign_database_deletes_nothing() {
     assert_deletes_nothing(&data);
 }
 
+/// A blob delete with a foreign database removes the row, but keeps the file,
+/// which a row of the directory's own database may name (ADR 1, point 3), as
+/// here, where the blob was pushed before the database was replaced.
+#[test]
+fn a_foreign_database_deletes_no_blob_file() {
+    let data = Data::new();
+    let other = Data::new();
+    let content = b"named by the directory's own database";
+    let digest = support::push_blob(&data.start(), "a", content);
+    other.restart();
+    data.copy_database_from(&other);
+    let kuramoci = data.start();
+    support::push_blob(&kuramoci, "a", content);
+    let path = format!("/v2/a/blobs/{digest}");
+    support::assert_accepted(&support::delete(&kuramoci, &path));
+    support::assert_unknown(&kuramoci, &path, support::BLOB_UNKNOWN);
+    assert!(support::blob_file(data.0.path(), &digest).exists());
+}
+
 #[test]
 fn a_directory_that_was_not_empty_gets_no_id() {
     let data = Data::new();
