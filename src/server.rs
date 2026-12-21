@@ -108,6 +108,11 @@ impl Server {
     /// Serves one connection on a task of its own, which holds `permit` until
     /// the connection closes.
     fn serve(&self, stream: TcpStream, permit: OwnedSemaphorePermit, graceful: &GracefulShutdown) {
+        // Nagle's algorithm holds back a small write until the data sent
+        // before it is acknowledged, which a client on a kept-alive
+        // connection may delay. Without it a connection still works, only
+        // slower, so it is served even if setting it fails.
+        let _ = stream.set_nodelay(true);
         let api = self.api.clone();
         let service = service_fn(move |request| {
             let api = api.clone();

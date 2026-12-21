@@ -1,8 +1,10 @@
-use std::io::{ErrorKind, Write};
-use std::time::Duration;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 use crate::support::{
-    Kuramoci, OK, TIMEOUT, get_v2, read_status_line, read_until_closed, send_get_v2,
+    Kuramoci, OCI_MANIFEST, OK, TIMEOUT, get_v2, push_blob, push_image, put, read_head,
+    read_status_line, read_until_closed, send_get_v2,
 };
 
 const PARTIAL_REQUEST: &[u8] = b"GET /v2/ HTTP/1.1\r\nHost: kuramoci\r\n";
@@ -113,4 +115,59 @@ fn a_second_sigterm_exits_without_waiting() {
 
     kuramoci.terminate();
     assert_eq!(kuramoci.wait().code(), Some(1));
+}
+
+/// Pulls on one connection. A new connection on Linux starts in quick-ACK
+/// mode, so its first pull can be fast even with Nagle's algorithm on.
+const PULLS: usize = 20;
+
+/// Half of 40 ms, the default minimum delay of an acknowledgement on Linux.
+const MEDIAN_BOUND: Duration = Duration::from_millis(20);
+
+/// A blob or manifest pull writes its headers and then its body. On a
+/// kept-alive connection the client may delay its acknowledgement of the
+/// headers, and with Nagle's algorithm the body would wait for it. The client
+/// here is a plain `TcpStream`, which sets neither `TCP_NODELAY` nor
+/// `TCP_QUICKACK`. The median pull must take less than half the shortest
+/// delay: a pull that waits takes longer, and a busy machine that slows a few
+/// pulls does not move the median.
+#[test]
+fn answers_pulls_on_a_kept_alive_connection_without_delay() {
+    let kuramoci = Kuramoci::start(&[]);
+    let blob: &[u8] = b"layer";
+    let digest = push_blob(&kuramoci, "a", blob);
+    let manifest = push_image(&kuramoci, "a", OCI_MANIFEST, "a");
+    let put = put(&kuramoci, "a", "latest", Some(OCI_MANIFEST), &manifest);
+    assert_eq!(put.status(), 201);
+
+    for (path, body) in [
+        (format!("/v2/a/blobs/{digest}"), blob),
+        ("/v2/a/manifests/latest".to_owned(), manifest.as_slice()),
+    ] {
+        let mut stream = kuramoci.connect();
+        let mut times: Vec<Duration> = (0..PULLS)
+            .map(|_| timed_get(&mut stream, &path, body))
+            .collect();
+        times.sort_unstable();
+        let median = times[PULLS / 2];
+        assert!(median < MEDIAN_BOUND, "GET {path} took {times:?}");
+    }
+}
+
+/// Sends `GET path` in a single write, so that Nagle's algorithm on the
+/// client cannot hold back part of it, and returns how long the response,
+/// whose body must be `body`, took to arrive.
+fn timed_get(stream: &mut TcpStream, path: &str, body: &[u8]) -> Duration {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: kuramoci\r\n\r\n");
+    let start = Instant::now();
+    stream
+        .write_all(request.as_bytes())
+        .expect("send the request");
+    let head = read_head(stream).expect("read the head");
+    assert!(head.starts_with(OK), "GET {path}: {head}");
+    let mut received = vec![0; body.len()];
+    stream.read_exact(&mut received).expect("read the body");
+    let time = start.elapsed();
+    assert!(received == body, "GET {path}");
+    time
 }
