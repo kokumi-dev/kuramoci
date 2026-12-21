@@ -74,6 +74,25 @@ pub async fn put(
     Ok(response)
 }
 
+/// "Deleting tags" and "Deleting Manifests", as ADR 4, points 2, 3 and 5,
+/// decide: 202 once the removal is committed, and 404 with the code of a `GET`
+/// where a `GET` answers 404, also for a repository that does not exist.
+pub async fn delete(
+    api: &Api,
+    name: &Name,
+    reference: &Reference,
+) -> Result<Response<Body>, Error> {
+    let deleted = match reference {
+        Reference::Tag(tag) => api.store.delete_tag(name, tag).await,
+        Reference::Digest(digest) => api.store.delete_manifest(name, digest).await,
+    };
+    if deleted.map_err(internal)? {
+        Ok(empty(StatusCode::ACCEPTED))
+    } else {
+        Err(Error::ManifestUnknown)
+    }
+}
+
 /// Reads the content a chunk at a time while the response is sent.
 fn content_body(api: &Api, name: &Name, manifest: &StoredManifest) -> SizedBody {
     let (store, name, digest) = (api.store.clone(), name.clone(), manifest.digest.clone());

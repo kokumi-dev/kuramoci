@@ -1,4 +1,4 @@
-//! "Listing Tags", ADR 1, point 1.
+//! "Listing Tags", ADR 1, point 1, and "Deleting tags", ADR 4, point 2.
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -56,6 +56,25 @@ impl Store {
                 Ok(page)
             })
             .await
+    }
+
+    /// Removes the tag only: its manifest stays (ADR 4, point 2). Returns
+    /// whether the repository had the tag.
+    pub async fn delete_tag(&self, name: &Name, tag: &Tag) -> Result<bool, Error> {
+        let (name, tag) = (name.clone(), tag.clone());
+        let deleted = self
+            .0
+            .database
+            .write(move |connection| {
+                connection.execute(
+                    "DELETE FROM tags
+                     WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
+                         AND name = ?2",
+                    (name.as_str(), tag.as_str()),
+                )
+            })
+            .await?;
+        Ok(deleted > 0)
     }
 }
 

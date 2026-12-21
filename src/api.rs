@@ -80,9 +80,8 @@ impl Api {
             },
             Route::Blob { name, digest } => match *request.method() {
                 Method::GET | Method::HEAD => blobs::get(self, &name, &digest, &request).await,
-                // Which deletes Kuramoci supports is not decided yet (ADR 2),
-                // and "Deleting Blobs" allows 405 for disabled deletes.
-                _ => Err(Error::MethodNotAllowed("GET, HEAD")),
+                Method::DELETE => blobs::delete(self, &name, &digest).await,
+                _ => Err(Error::MethodNotAllowed("DELETE, GET, HEAD")),
             },
             Route::Uploads { name } => match *request.method() {
                 Method::POST => uploads::start(self, &name, request).await,
@@ -99,10 +98,8 @@ impl Api {
                     manifests::get(self, &name, &reference, &request).await
                 }
                 Method::PUT => manifests::put(self, &name, &reference, request).await,
-                // Which deletes Kuramoci supports is not decided yet (ADR 2),
-                // and "Deleting tags" and "Deleting Manifests" allow 405 for
-                // disabled deletes.
-                _ => Err(Error::MethodNotAllowed("GET, HEAD, PUT")),
+                Method::DELETE => manifests::delete(self, &name, &reference).await,
+                _ => Err(Error::MethodNotAllowed("DELETE, GET, HEAD, PUT")),
             },
             Route::Tags { name } => match *request.method() {
                 Method::GET | Method::HEAD => tags::list(self, &name, &request).await,

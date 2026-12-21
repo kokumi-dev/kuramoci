@@ -43,13 +43,16 @@ fn other_methods_answer_405_with_allow() {
     let kuramoci = Kuramoci::start(&[]);
     let routes = [
         ("/v2/".to_owned(), "GET, HEAD"),
-        (format!("/v2/{NAME}/blobs/{DIGEST}"), "GET, HEAD"),
+        (format!("/v2/{NAME}/blobs/{DIGEST}"), "DELETE, GET, HEAD"),
         (format!("/v2/{NAME}/blobs/uploads/"), "POST"),
         (
             format!("/v2/{NAME}/blobs/uploads/1"),
             "GET, HEAD, PATCH, PUT",
         ),
-        (format!("/v2/{NAME}/manifests/latest"), "GET, HEAD, PUT"),
+        (
+            format!("/v2/{NAME}/manifests/latest"),
+            "DELETE, GET, HEAD, PUT",
+        ),
         (format!("/v2/{NAME}/tags/list"), "GET, HEAD"),
         (format!("/v2/{NAME}/referrers/{DIGEST}"), "GET, HEAD"),
     ];
@@ -63,16 +66,6 @@ fn other_methods_answer_405_with_allow() {
     // The spec has no endpoint to cancel an upload.
     let response = send(&kuramoci, "DELETE", "/v2/a/blobs/uploads/1");
     assert_eq!(response.status(), 405);
-    // "Deleting Blobs", "Deleting tags" and "Deleting Manifests" allow 405
-    // while deletes are disabled.
-    let response = send(&kuramoci, "DELETE", &format!("/v2/a/blobs/{DIGEST}"));
-    assert_eq!(response.status(), 405);
-    assert_eq!(response.headers()["allow"], "GET, HEAD");
-    for reference in ["latest", DIGEST] {
-        let response = send(&kuramoci, "DELETE", &format!("/v2/a/manifests/{reference}"));
-        assert_eq!(response.status(), 405, "{reference}");
-        assert_eq!(response.headers()["allow"], "GET, HEAD, PUT", "{reference}");
-    }
 }
 
 #[test]

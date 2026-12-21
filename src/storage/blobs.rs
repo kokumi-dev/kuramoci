@@ -1,5 +1,6 @@
-//! Blob files: how they are read, how an upload is published as one, and how
-//! a repository mounts one. ADR 1, points 2 and 3.
+//! Blob files: how they are read, how an upload is published as one, how a
+//! repository mounts one and how it gives one up. ADR 1, points 2 and 3, and
+//! ADR 4, point 4.
 
 use std::convert::identity;
 use std::fmt;
@@ -175,6 +176,28 @@ impl Store {
             .await
     }
 
+    /// "Deleting Blobs", as ADR 4, point 4, decides: the repository's row is
+    /// removed only if no manifest of the repository references the blob, see
+    /// `delete_row`. The file stays while another repository's row names it.
+    /// Otherwise it is deleted after the commit, under the digest lock, unless
+    /// a push has named it again in between (ADR 2, point 4). A mount cannot,
+    /// since it needs a row of the digest. This returns after that step, as a
+    /// blob delete frees the file at once if no other repository holds it
+    /// (ADR 4, "Consequences").
+    pub async fn delete_blob(&self, name: &Name, digest: &Digest) -> Result<BlobDelete, Error> {
+        let (row_name, row_digest) = (name.clone(), digest.clone());
+        let deleted = self
+            .0
+            .database
+            .write(move |connection| delete_row(connection, &row_name, &row_digest))
+            .await?;
+        if deleted == BlobDelete::Deleted {
+            let _lock = self.0.publishing.lock(digest.clone()).await;
+            self.remove_unnamed_blob(digest).await;
+        }
+        Ok(deleted)
+    }
+
     /// "Single POST": no row names the upload file.
     pub async fn upload(&self, name: &Name, digest: &Digest) -> Result<BlobWriter, PushError> {
         let hasher = Hasher::new(digest).ok_or(PushError::DigestUnsupported)?;
@@ -302,6 +325,57 @@ fn size(connection: &Connection, name: &Name, digest: &Digest) -> rusqlite::Resu
             |row| row.get(0),
         )
         .optional()
+}
+
+/// What a blob delete did (ADR 4, point 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobDelete {
+    Deleted,
+    /// The repository does not hold the blob, or holds it damaged, which
+    /// counts as absent (ADR 1, point 3).
+    Unknown,
+    /// A manifest of the repository references the blob, so it stays.
+    Referenced,
+}
+
+/// Removes the repository's row of the blob unless a manifest of the
+/// repository references it. The check and the removal share one
+/// `BEGIN IMMEDIATE` transaction, so a manifest push that commits after it
+/// finds the blob missing and fails (ADR 1, point 4).
+///
+/// Only references of kind `blob`, from a config or a layer, count. An index
+/// records every entry of its `manifests` as a reference of kind `manifest`,
+/// whatever the entry's media type, so such an entry can carry a blob's
+/// digest. It names a manifest that the index lists, which the repository need
+/// not hold (ADR 3, point 1), not a blob that a manifest needs.
+fn delete_row(
+    connection: &mut Connection,
+    name: &Name,
+    digest: &Digest,
+) -> rusqlite::Result<BlobDelete> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = (name.as_str(), digest.as_str());
+    let deleted = if size(&transaction, name, digest)?.is_none() {
+        BlobDelete::Unknown
+    } else if transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM manifest_references
+         WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
+             AND digest = ?2 AND kind = 'blob')",
+        key,
+        |row| row.get(0),
+    )? {
+        BlobDelete::Referenced
+    } else {
+        transaction.execute(
+            "DELETE FROM blobs
+             WHERE repository_id = (SELECT id FROM repositories WHERE name = ?1)
+                 AND digest = ?2",
+            key,
+        )?;
+        BlobDelete::Deleted
+    };
+    transaction.commit()?;
+    Ok(deleted)
 }
 
 /// Whether any repository's row of the digest is marked damaged.
@@ -719,5 +793,67 @@ impl Write for Hasher {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::storage::DataDir;
+
+    /// A publish commits its row under the digest lock. One that does so
+    /// after a delete removed the last row of the digest, while the delete
+    /// waits for the lock, keeps the file: the delete looks for rows only once
+    /// it holds the lock (ADR 2, point 4).
+    #[tokio::test]
+    async fn a_delete_keeps_a_file_that_a_publish_names_while_it_waits() {
+        let dir = tempfile::tempdir().expect("create a data directory");
+        let data_dir = DataDir::open(dir.path()).expect("open the data directory");
+        let store = data_dir.store();
+        let [a, b] = ["a", "b"].map(|name| Name::parse(name).expect("a name"));
+        let digest = Digest::sha256(b"content");
+        let mut upload = store.upload(&a, &digest).await.expect("start an upload");
+        upload
+            .write(Bytes::from_static(b"content"))
+            .await
+            .expect("write");
+        upload.publish().await.expect("publish the blob");
+
+        let lock = store.0.publishing.lock(digest.clone()).await;
+        let mut delete = tokio::spawn({
+            let (store, digest) = (store.clone(), digest.clone());
+            async move { store.delete_blob(&a, &digest).await }
+        });
+        let waited = tokio::time::timeout(Duration::from_millis(100), &mut delete).await;
+        assert!(waited.is_err(), "the delete did not wait for the lock");
+        // The delete holds the writer or has used it, and the writer serves
+        // its users in turn, so this runs after the delete's transaction.
+        let row = digest.clone();
+        let rows_before = store
+            .0
+            .database
+            .write(move |connection| {
+                let rows: i64 = connection.query_row(
+                    "SELECT count(*) FROM blobs WHERE digest = ?1",
+                    [row.as_str()],
+                    |row| row.get(0),
+                )?;
+                create_repository(connection, &b)?;
+                connection.execute(
+                    "INSERT INTO blobs (repository_id, digest, size)
+                     SELECT id, ?2, 7 FROM repositories WHERE name = ?1",
+                    (b.as_str(), row.as_str()),
+                )?;
+                Ok(rows)
+            })
+            .await
+            .expect("insert a row for b");
+        assert_eq!(rows_before, 0, "the delete has not removed the last row");
+        drop(lock);
+        let deleted = delete.await.expect("the delete task");
+        assert_eq!(deleted.expect("delete the blob"), BlobDelete::Deleted);
+        assert!(store.blob_path(&digest).exists());
     }
 }

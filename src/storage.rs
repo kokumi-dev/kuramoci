@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rusqlite::Connection;
 use tokio::sync::Semaphore;
 
-pub use blobs::{BlobReader, BlobWriter};
+pub use blobs::{BlobDelete, BlobReader, BlobWriter};
 use database::Database;
 use locks::Locks;
 pub use manifests::{ManifestWriter, StoredManifest};

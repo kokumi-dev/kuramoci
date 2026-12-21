@@ -25,6 +25,9 @@ pub enum Error {
     /// An `n` of "Listing Tags" that is not a non-negative integer.
     PageSizeInvalid,
     MethodNotAllowed(&'static str),
+    /// A blob delete refused because a manifest of the repository references
+    /// the blob (ADR 4, point 4).
+    BlobReferenced,
     RequestTimeout,
     Internal,
 }
@@ -111,6 +114,13 @@ impl Error {
                 "UNSUPPORTED",
                 "the operation is unsupported",
             ),
+            // ADR 4, point 4. "Deleting Blobs" allows 405 where deletion is
+            // disabled.
+            Self::BlobReferenced => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "DENIED",
+                "blob referenced by a manifest of the repository",
+            ),
             // No code fits.
             Self::PageSizeInvalid => return (StatusCode::BAD_REQUEST, None),
             Self::RequestTimeout => return (StatusCode::REQUEST_TIMEOUT, None),
@@ -138,7 +148,13 @@ impl Error {
         *response.status_mut() = status;
         let headers = response.headers_mut();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Self::MethodNotAllowed(allow) = self {
+        let allow = match self {
+            Self::MethodNotAllowed(allow) => Some(allow),
+            // The blob can be pulled, but not deleted while it is referenced.
+            Self::BlobReferenced => Some("GET, HEAD"),
+            _ => None,
+        };
+        if let Some(allow) = allow {
             headers.insert(ALLOW, HeaderValue::from_static(allow));
         }
         response
