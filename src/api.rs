@@ -108,7 +108,7 @@ impl Api {
                 _ => Err(Error::MethodNotAllowed("GET, HEAD")),
             },
             Route::Referrers { name, digest } => match *request.method() {
-                Method::GET | Method::HEAD => referrers::list(&name, &digest, &request).await,
+                Method::GET | Method::HEAD => referrers::list(self, &name, &digest, &request).await,
                 _ => Err(Error::MethodNotAllowed("GET, HEAD")),
             },
         }

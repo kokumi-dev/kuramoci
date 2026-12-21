@@ -1,13 +1,13 @@
 use std::io;
 use std::time::Duration;
 
-use hyper::body::{Body as _, Bytes, Incoming};
-use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::body::{Body as _, Incoming};
+use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, LOCATION};
+use hyper::{Request, Response, StatusCode};
 
 use super::blobs::DOCKER_CONTENT_DIGEST;
 use super::body::SizedBody;
-use super::{Api, Body, Error, empty, full, header_value, internal, next_data, push_error};
+use super::{Api, Body, Error, empty, header_value, internal, next_data, push_error};
 use crate::manifest::MediaType;
 use crate::reference::{Name, Reference};
 use crate::storage::{ManifestWriter, StoredManifest};
@@ -27,25 +27,21 @@ pub async fn get(
         .await
         .map_err(internal)?
         .ok_or(Error::ManifestUnknown)?;
-    let mut response = if request.method() == Method::HEAD {
-        let mut response = Response::new(full(Bytes::new()));
-        // hyper keeps it on a response to HEAD, whose body is empty.
-        response
-            .headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from(manifest.size));
-        response
-    } else {
-        Response::new(content_body(api, name, &manifest).into())
-    };
+    let mut response = content_body(api, name, &manifest).into_response(request.method());
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, header_value(&manifest.media_type)?);
     headers.insert(DOCKER_CONTENT_DIGEST, header_value(&manifest.digest)?);
     Ok(response)
 }
 
+const OCI_SUBJECT: HeaderName = HeaderName::from_static("oci-subject");
+
 /// "Pushing Manifests". A push by tag also moves the tag. A body larger than
 /// the limit is refused with 413, before it is read if its `Content-Length`
-/// says so.
+/// says so. "Pushing Manifests with Subject": a registry that supports the
+/// referrers API "MUST respond with the response header `OCI-Subject: <subject
+/// digest>`". Kuramoci sends it also for a manifest that it holds already,
+/// whose subject it recorded at the first push.
 pub async fn put(
     api: &Api,
     name: &Name,
@@ -63,7 +59,7 @@ pub async fn put(
         writer.abandon().await;
         return Err(err);
     }
-    let digest = writer
+    let (digest, subject) = writer
         .publish(name, reference, content_type)
         .await
         .map_err(push_error)?;
@@ -72,6 +68,9 @@ pub async fn put(
     let location = format!("/v2/{name}/manifests/{digest}");
     headers.insert(LOCATION, header_value(location)?);
     headers.insert(DOCKER_CONTENT_DIGEST, header_value(&digest)?);
+    if let Some(subject) = subject {
+        headers.insert(OCI_SUBJECT, header_value(subject)?);
+    }
     Ok(response)
 }
 

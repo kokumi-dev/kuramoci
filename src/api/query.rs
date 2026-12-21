@@ -3,6 +3,8 @@
 //! in HTML forms: digests and media types contain `+`, and no value contains a
 //! space.
 
+use std::fmt::Write;
+
 /// The first value of `key`. Escapes that are not valid stay as they are, and
 /// bytes that are not UTF-8 after decoding become U+FFFD, so that a value
 /// that should have a grammar fails it.
@@ -10,6 +12,21 @@ pub fn get(query: Option<&str>, key: &str) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         (decode(name) == key).then(|| decode(value))
+    })
+}
+
+/// Percent-encodes every byte but the unreserved characters of RFC 3986,
+/// section 2.3, so that `get` reads `text` back, whichever client follows a
+/// URI that holds it.
+pub fn encode(text: &str) -> String {
+    text.bytes().fold(String::new(), |mut encoded, byte| {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+        encoded
     })
 }
 
@@ -60,6 +77,18 @@ mod tests {
         assert_eq!(get(None, "digest"), None);
         assert_eq!(get(Some("digest"), "digest").as_deref(), Some(""));
         assert_eq!(get(Some("dig%65st=a"), "digest").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn encodes_what_it_decodes() {
+        let text = "application/vnd.a+json; b=c&d~é%";
+        let encoded = encode(text);
+        assert_eq!(
+            encoded,
+            "application%2Fvnd.a%2Bjson%3B%20b%3Dc%26d~%C3%A9%25"
+        );
+        let query = format!("a={encoded}");
+        assert_eq!(get(Some(&query), "a").as_deref(), Some(text));
     }
 
     #[test]

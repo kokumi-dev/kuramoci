@@ -1,5 +1,6 @@
-//! Manifests, their references and tags. "Pushing Manifests" and "Pulling
-//! manifests", ADR 1, points 1 and 4.
+//! Manifests, their references, subjects and tags. "Pushing Manifests",
+//! "Pushing Manifests with Subject" and "Pulling manifests", ADR 1, points 1
+//! and 4.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -9,17 +10,20 @@ use hyper::body::Bytes;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::blobs::Hasher;
+use super::referrers::MAX_DESCRIPTOR;
 use super::uploads::Batched;
 use super::{Error, PushError, Store, blocking, create_repository, discard};
-use crate::manifest::{Manifest, MediaType, Target};
+use crate::manifest::{Manifest, MediaType, Referrer, Target};
 use crate::reference::{Digest, Name, Reference, Tag, UploadId};
 
 /// "Pushing Manifests": "Client and registry implementations SHOULD expect to
 /// be able to support manifest pushes of at least 4 megabytes."
-const MAX_SIZE: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_SIZE: u64 = 4 * 1024 * 1024;
 
-/// How many manifest pushes may hold their content in memory at once, each up
-/// to `MAX_SIZE` and the references parsed from it. A push waits for a permit
+/// How many manifest pushes may hold a manifest in memory at once. A push holds
+/// its content, up to `MAX_SIZE`, and what it reads from it: the references,
+/// and for a referrer its subject, `artifactType` and the descriptor that
+/// lists it, which repeat parts of the content. A push waits for a permit
 /// only once its content has arrived, and then does only local work: it reads,
 /// checks and stores the content. The database stores one manifest at a time,
 /// and two let one push be read and parsed while another is stored.
@@ -143,13 +147,13 @@ impl ManifestWriter {
 
     /// Checks the content and stores it in one transaction (ADR 1, point 1).
     /// `content_type` is the type that the `Content-Type` of the push names.
-    /// Returns the manifest's digest.
+    /// Returns the manifest's digest and its subject.
     pub async fn publish(
         mut self,
         name: &Name,
         reference: &Reference,
         content_type: Option<MediaType>,
-    ) -> Result<Digest, PushError> {
+    ) -> Result<(Digest, Option<Digest>), PushError> {
         let published = self.check_and_store(name, reference, content_type).await;
         discard(self.path()).await;
         published
@@ -164,7 +168,7 @@ impl ManifestWriter {
         name: &Name,
         reference: &Reference,
         content_type: Option<MediaType>,
-    ) -> Result<Digest, PushError> {
+    ) -> Result<(Digest, Option<Digest>), PushError> {
         drop(self.file.finish().await?);
         let _in_memory = self
             .store
@@ -178,11 +182,20 @@ impl ManifestWriter {
         let (digest, manifest, content) = blocking(move || {
             let content = fs::read(&path).map_err(Error::io("read", &path))?;
             let digest = digest_of(&checked, &content)?;
-            let manifest =
-                Manifest::parse(&content, content_type).ok_or(PushError::ManifestInvalid)?;
+            let manifest = Manifest::parse(&content, content_type, &digest)
+                .ok_or(PushError::ManifestInvalid)?;
+            if manifest
+                .referrer()
+                .is_some_and(|referrer| referrer.descriptor().len() as u64 > MAX_DESCRIPTOR)
+            {
+                return Err(PushError::ManifestTooLarge);
+            }
             Ok::<_, PushError>((digest, manifest, content))
         })
         .await??;
+        let subject = manifest
+            .referrer()
+            .map(|referrer| referrer.subject().clone());
         let tag = match reference {
             Reference::Tag(tag) => Some(tag.clone()),
             Reference::Digest(_) => None,
@@ -202,7 +215,7 @@ impl ManifestWriter {
                 )
             })
             .await??;
-        Ok(digest)
+        Ok((digest, subject))
     }
 
     fn path(&self) -> PathBuf {
@@ -226,7 +239,9 @@ fn digest_of(reference: &Reference, content: &[u8]) -> Result<Digest, PushError>
 }
 
 /// Stores the manifest and moves the tag, unless `refusal` names a reason not
-/// to. The first push to a repository creates it.
+/// to. The first push to a repository creates it, and the first push of a
+/// manifest records its subject, `artifactType` and descriptor, which depend
+/// only on the content and the type that a later push cannot change.
 fn store(
     connection: &mut Connection,
     name: &Name,
@@ -254,13 +269,18 @@ fn store(
         return Ok(Err(refusal));
     }
     if stored.is_none() {
+        let referrer = manifest.referrer();
         transaction.execute(
-            "INSERT INTO manifests (repository_id, digest, media_type, content)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO manifests
+                 (repository_id, digest, media_type, subject, artifact_type, descriptor, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             (
                 repository,
                 digest.as_str(),
                 manifest.media_type().as_str(),
+                referrer.map(|referrer| referrer.subject().as_str()),
+                referrer.and_then(Referrer::artifact_type),
+                referrer.map(|referrer| referrer.descriptor().as_bytes()),
                 content,
             ),
         )?;
@@ -380,16 +400,14 @@ fn find(
         .optional()
 }
 
-/// Incremental BLOB I/O needs the row id, which a table without `WITHOUT
-/// ROWID` has.
+/// The row id of the manifest `?2` of the repository `?1`. Incremental BLOB
+/// I/O needs it, and a table without `WITHOUT ROWID` has it.
+pub(super) const ROW_ID: &str = "SELECT manifests.rowid FROM manifests
+     JOIN repositories ON repositories.id = manifests.repository_id
+     WHERE repositories.name = ?1 AND manifests.digest = ?2";
+
 fn row_id(connection: &Connection, name: &Name, digest: &Digest) -> rusqlite::Result<Option<i64>> {
     connection
-        .query_row(
-            "SELECT manifests.rowid FROM manifests
-             JOIN repositories ON repositories.id = manifests.repository_id
-             WHERE repositories.name = ?1 AND manifests.digest = ?2",
-            (name.as_str(), digest.as_str()),
-            |row| row.get(0),
-        )
+        .query_row(ROW_ID, (name.as_str(), digest.as_str()), |row| row.get(0))
         .optional()
 }

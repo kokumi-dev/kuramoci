@@ -49,9 +49,19 @@ impl Tag {
 pub struct Digest(String);
 
 impl Digest {
-    /// Checks `text` against the grammar of "Digests", and the encoded part
-    /// of `sha256` and `sha512` digests against "Registered algorithms".
+    /// The longest digest that Kuramoci accepts. "Digests" sets no limit, but
+    /// a digest goes into paths, headers and database keys. The longest
+    /// registered digest, `sha512`, has 135 characters, and "Digests" asks to
+    /// accept other algorithms, which stay accepted up to this length.
+    const MAX_LEN: usize = 255;
+
+    /// Checks `text` against the grammar of "Digests" and `MAX_LEN`, and the
+    /// encoded part of `sha256` and `sha512` digests against "Registered
+    /// algorithms".
     pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > Self::MAX_LEN {
+            return None;
+        }
         let (algorithm, encoded) = text.split_once(':')?;
         let valid = match algorithm {
             "sha256" => is_lower_hex(encoded, 64),
@@ -232,11 +242,13 @@ mod tests {
     fn digests() {
         let sha256 = format!("sha256:{}", "0123456789abcdef".repeat(4));
         let sha512 = format!("sha512:{}", "0123456789abcdef".repeat(8));
+        let longest = format!("a:{}", "b".repeat(253));
         for valid in [
             &sha256,
             &sha512,
             "multihash+base58:QmRZxt2b1FVZPNqd8hsiykDL3TdBDeTSPX9Kv46HmX4Gx8",
             "sha256+b64u:LCa0a2j_xo_5m0U8HTBBNBNCLXBkg7-g-YpeiGJm564",
+            &longest,
         ] {
             assert!(Digest::parse(valid).is_some(), "{valid}");
         }
@@ -254,6 +266,7 @@ mod tests {
             "a+:abc",
             "a:b:c",
             "a:b/c",
+            &format!("{longest}b"),
         ] {
             assert!(Digest::parse(invalid).is_none(), "{invalid}");
         }

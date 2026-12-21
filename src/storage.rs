@@ -6,6 +6,7 @@ mod database;
 mod locks;
 mod manifests;
 mod recovery;
+mod referrers;
 mod tags;
 mod uploads;
 
@@ -25,6 +26,7 @@ pub use blobs::BlobWriter;
 use database::Database;
 use locks::Locks;
 pub use manifests::{ManifestWriter, StoredManifest};
+pub use referrers::ReferrerPage;
 pub use uploads::Chunk;
 use uploads::LastUse;
 
@@ -316,7 +318,8 @@ pub enum PushError {
     DigestMismatch,
     ManifestInvalid,
     /// Larger than the 4 MiB that "Pushing Manifests" asks registries to
-    /// accept.
+    /// accept, or a referrer whose descriptor does not fit in a page of the
+    /// referrers list on its own.
     ManifestTooLarge,
     /// The repository does not hold everything the manifest references (ADR 1,
     /// point 4).

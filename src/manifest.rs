@@ -1,13 +1,15 @@
 //! The manifests Kuramoci accepts, and what they reference: "Image Manifest",
 //! "Image Index" and "Content Descriptors" of the Image Spec, and the Docker
 //! formats that its "Compatibility Matrix" names. Kuramoci stores manifests as
-//! they were pushed, so it reads only what it checks (ADR 1, point 4).
+//! they were pushed, so it reads only what it checks (ADR 1, point 4), and what
+//! "Listing Referrers" shows.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
 
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
 
 use crate::reference::Digest;
 
@@ -57,6 +59,11 @@ impl MediaType {
     fn is_index(self) -> bool {
         matches!(self, Self::OciIndex | Self::DockerManifestList)
     }
+
+    /// The Docker formats have no `subject`.
+    fn has_subject(self) -> bool {
+        matches!(self, Self::OciManifest | Self::OciIndex)
+    }
 }
 
 /// What a descriptor in a manifest points to.
@@ -80,19 +87,39 @@ const NOT_PUSHED: [&str; 4] = [
     "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
 ];
 
+/// The longest `artifactType` that Kuramoci records for a referrer, in bytes:
+/// its own, or the config type that stands in for it. RFC 6838, section 4.2,
+/// which `artifactType` and the `mediaType` of a descriptor must follow,
+/// limits a type name and a subtype name to 127 characters each, all ASCII,
+/// so with the `/` between them a type has at most 255. Only referrers are
+/// checked, since Kuramoci records the type of no other manifest.
+const MAX_ARTIFACT_TYPE: usize = 255;
+
 /// A manifest that Kuramoci accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     media_type: MediaType,
     targets: HashSet<Target>,
+    referrer: Option<Referrer>,
+}
+
+/// What "Listing Referrers" shows of a manifest with a `subject`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referrer {
+    subject: Digest,
+    artifact_type: Option<String>,
+    /// As compact JSON.
+    descriptor: String,
 }
 
 impl Manifest {
-    /// `content_type` is the type that the `Content-Type` of the push names.
-    /// `None` if the content is not a manifest of a type in `MediaType`, breaks
-    /// a rule of its schema that Kuramoci reads, or could be read otherwise
-    /// (`FromObject`).
-    pub fn parse(content: &[u8], content_type: Option<MediaType>) -> Option<Self> {
+    /// `content_type` is the type that the `Content-Type` of the push names,
+    /// and `digest` the digest of the content, which a referrer's descriptor
+    /// names. `None` if the content is not a manifest of a type in
+    /// `MediaType`, breaks a rule of its schema that Kuramoci reads, could be
+    /// read otherwise (`FromObject`), or is a referrer whose `artifactType` is
+    /// longer than `MAX_ARTIFACT_TYPE`.
+    pub fn parse(content: &[u8], content_type: Option<MediaType>, digest: &Digest) -> Option<Self> {
         let document: Document = serde_json::from_slice(content).ok()?;
         if document.schema_version != Some(2) {
             return None;
@@ -103,13 +130,40 @@ impl Manifest {
             let digests = manifests.iter().map(Descriptor::digest);
             digests.map(|digest| digest.map(Target::Manifest)).collect()
         } else {
-            let config = document.config?.digest().map(Target::Blob);
+            let config = document.config.as_ref()?.digest().map(Target::Blob);
             let layers = document.layers?;
             layers.iter().map(layer).chain([config]).collect()
+        };
+        let referrer = match document.subject {
+            Some(subject) if media_type.has_subject() => {
+                let subject = subject.digest()?;
+                let artifact_type =
+                    artifact_type(document.artifact_type, document.config, media_type);
+                if artifact_type
+                    .as_ref()
+                    .is_some_and(|artifact_type| artifact_type.len() > MAX_ARTIFACT_TYPE)
+                {
+                    return None;
+                }
+                let descriptor = descriptor(
+                    media_type,
+                    digest,
+                    content.len(),
+                    artifact_type.as_deref(),
+                    document.annotations,
+                );
+                Some(Referrer {
+                    subject,
+                    artifact_type,
+                    descriptor,
+                })
+            }
+            _ => None,
         };
         Some(Self {
             media_type,
             targets: targets?,
+            referrer,
         })
     }
 
@@ -121,6 +175,65 @@ impl Manifest {
     pub fn targets(&self) -> &HashSet<Target> {
         &self.targets
     }
+
+    /// `None` without a `subject`, which only the OCI formats have.
+    pub fn referrer(&self) -> Option<&Referrer> {
+        self.referrer.as_ref()
+    }
+}
+
+impl Referrer {
+    pub fn subject(&self) -> &Digest {
+        &self.subject
+    }
+
+    pub fn artifact_type(&self) -> Option<&str> {
+        self.artifact_type.as_deref()
+    }
+
+    /// The descriptor that lists the manifest among the referrers of its
+    /// subject, as compact JSON.
+    pub fn descriptor(&self) -> &str {
+        &self.descriptor
+    }
+}
+
+/// The descriptor of a referrer. "Listing Referrers": it "MUST include
+/// annotations from the image manifest or index". The annotations are dropped
+/// once copied, so that a push does not hold them twice.
+fn descriptor(
+    media_type: MediaType,
+    digest: &Digest,
+    size: usize,
+    artifact_type: Option<&str>,
+    annotations: Option<Annotations>,
+) -> String {
+    let media_type = media_type.as_str();
+    let mut json = format!(r#"{{"mediaType":"{media_type}","digest":"{digest}","size":{size}"#);
+    if let Some(artifact_type) = artifact_type {
+        json.push_str(r#","artifactType":"#);
+        json.push_str(&Value::from(artifact_type).to_string());
+    }
+    if let Some(Annotations(annotations)) = annotations {
+        json.push_str(r#","annotations":"#);
+        json.push_str(&annotations);
+    }
+    json.push('}');
+    json
+}
+
+/// "Listing Referrers": the `artifactType` of the manifest, else for an image
+/// manifest the `mediaType` of its config, and none for an index. An empty
+/// value counts as missing.
+fn artifact_type(
+    own: Option<String>,
+    config: Option<Descriptor>,
+    media_type: MediaType,
+) -> Option<String> {
+    let config = config.filter(|_| media_type == MediaType::OciManifest);
+    own.into_iter()
+        .chain(config.map(|config| config.media_type))
+        .find(|artifact_type| !artifact_type.is_empty())
 }
 
 /// "Pushing Manifests": if a manifest has a `mediaType` field, "clients MUST
@@ -150,20 +263,24 @@ fn layer(descriptor: &Descriptor) -> Option<Target> {
 /// The top-level properties of the accepted formats, read in one pass. A push
 /// without `Content-Type` names its type only in `mediaType`, which may come
 /// after the others, so `config`, `layers` and `manifests` are all read as
-/// their formats define them, whatever the type. An image manifest whose
-/// `manifests` is not a list of descriptors is therefore refused, and so is an
-/// index with such a `config` or `layers`, although "Considerations" in the
-/// Image Spec says implementations "SHOULD NOT generate an error if they
-/// encounter an unknown property in a known media type". Such content has a
-/// property of the other kind of manifest in another shape, and a second pass
-/// that skipped it would add more than it gains.
+/// their formats define them, whatever the type, and so are `subject`,
+/// `artifactType` and `annotations`, which the Docker formats lack. An image
+/// manifest whose `manifests` is not a list of descriptors is therefore
+/// refused, and so is an index with such a `config` or `layers`, although
+/// "Considerations" in the Image Spec says implementations "SHOULD NOT generate
+/// an error if they encounter an unknown property in a known media type". Such
+/// content has a property of the other kind of manifest in another shape, and
+/// a second pass that skipped it would add more than it gains.
 #[derive(Default)]
 struct Document {
     schema_version: Option<u64>,
     media_type: Option<String>,
+    artifact_type: Option<String>,
     config: Option<Descriptor>,
     layers: Option<Vec<Descriptor>>,
     manifests: Option<Vec<Descriptor>>,
+    subject: Option<Descriptor>,
+    annotations: Option<Annotations>,
 }
 
 impl FromObject for Document {
@@ -171,18 +288,24 @@ impl FromObject for Document {
         const NAMES: &[&str] = &[
             "schemaVersion",
             "mediaType",
+            "artifactType",
             "config",
             "layers",
             "manifests",
+            "subject",
+            "annotations",
         ];
         let mut document = Self::default();
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "schemaVersion" => set(&mut document.schema_version, &key, &mut map)?,
                 "mediaType" => set(&mut document.media_type, &key, &mut map)?,
+                "artifactType" => set(&mut document.artifact_type, &key, &mut map)?,
                 "config" => set(&mut document.config, &key, &mut map)?,
                 "layers" => set(&mut document.layers, &key, &mut map)?,
                 "manifests" => set(&mut document.manifests, &key, &mut map)?,
+                "subject" => set(&mut document.subject, &key, &mut map)?,
+                "annotations" => set(&mut document.annotations, &key, &mut map)?,
                 other => skip(other, NAMES, &mut map)?,
             }
         }
@@ -234,6 +357,34 @@ impl FromObject for Descriptor {
 }
 
 impl<'de> Deserialize<'de> for Descriptor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+/// "Annotations" of the Image Spec: "a key-value map where both the key and
+/// value MUST be strings", kept as compact JSON. A key that repeats stays, so
+/// that a client reads the same value from the referrers list as from the
+/// manifest.
+struct Annotations(String);
+
+impl FromObject for Annotations {
+    fn from_object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut json = String::from("{");
+        while let Some((key, value)) = map.next_entry::<String, String>()? {
+            if json.len() > 1 {
+                json.push(',');
+            }
+            json.push_str(&Value::String(key).to_string());
+            json.push(':');
+            json.push_str(&Value::String(value).to_string());
+        }
+        json.push('}');
+        Ok(Self(json))
+    }
+}
+
+impl<'de> Deserialize<'de> for Annotations {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(ObjectVisitor(PhantomData))
     }
@@ -321,20 +472,48 @@ mod tests {
     #[test]
     fn reads_the_targets_of_images_and_indexes() {
         let oci = MediaType::OciManifest;
-        let manifest = Manifest::parse(image("a/b").as_bytes(), Some(oci)).expect("an image");
+        let manifest =
+            Manifest::parse(image("a/b").as_bytes(), Some(oci), &digest('3')).expect("an image");
         let targets = HashSet::from([Target::Blob(digest('1')), Target::Blob(digest('2'))]);
         assert_eq!(manifest.targets(), &targets);
 
         let docker = "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip";
-        let manifest = Manifest::parse(image(docker).as_bytes(), Some(oci)).expect("an image");
+        let manifest =
+            Manifest::parse(image(docker).as_bytes(), Some(oci), &digest('3')).expect("an image");
         assert!(manifest.targets().contains(&Target::NotPushed(digest('2'))));
 
         let index = format!(r#"{{"schemaVersion":2,"manifests":[{CONFIG},{CONFIG}]}}"#);
         let list = MediaType::DockerManifestList;
-        let manifest = Manifest::parse(index.as_bytes(), Some(list)).expect("a list");
+        let manifest = Manifest::parse(index.as_bytes(), Some(list), &digest('3')).expect("a list");
         assert_eq!(manifest.media_type(), list);
         let targets = HashSet::from([Target::Manifest(digest('1'))]);
         assert_eq!(manifest.targets(), &targets);
+    }
+
+    /// The annotations as compact JSON, in their order and with a key that
+    /// repeats, and the `artifactType` escaped.
+    #[test]
+    fn writes_the_descriptor_of_a_referrer() {
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"artifactType":"a\"","config":{CONFIG},"layers":[],
+            "subject":{CONFIG},"annotations":{{ "b" : "\u00e9\/" , "a":"\"", "b":"" }}}}"#
+        );
+        let parsed = Manifest::parse(
+            manifest.as_bytes(),
+            Some(MediaType::OciManifest),
+            &digest('2'),
+        );
+        let descriptor = parsed
+            .as_ref()
+            .and_then(Manifest::referrer)
+            .map(Referrer::descriptor);
+        let expected = format!(
+            r#"{{"mediaType":"{}","digest":"{}","size":{},"artifactType":"a\"","annotations":{{"b":"é/","a":"\"","b":""}}}}"#,
+            MediaType::OciManifest.as_str(),
+            digest('2'),
+            manifest.len()
+        );
+        assert_eq!(descriptor, Some(expected.as_str()));
     }
 
     /// As Go's `encoding/json` folds them.
