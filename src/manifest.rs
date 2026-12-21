@@ -1,8 +1,8 @@
 //! The manifests Kuramoci accepts, and what they reference: "Image Manifest",
 //! "Image Index" and "Content Descriptors" of the Image Spec, and the Docker
 //! formats that its "Compatibility Matrix" names. Kuramoci stores manifests as
-//! they were pushed, so it reads only what it checks (ADR 1, point 4), and what
-//! "Listing Referrers" shows.
+//! they were pushed, so it reads only the references that it checks and
+//! records (ADR 1, point 4, and ADR 3), and what "Listing Referrers" shows.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::reference::Digest;
 
-/// The manifest formats whose references Kuramoci can check.
+/// The manifest formats whose references Kuramoci reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaType {
     OciManifest,
@@ -73,6 +73,8 @@ pub enum Target {
     /// A layer that clients do not push, which the repository need not hold
     /// (ADR 1, point 4).
     NotPushed(Digest),
+    /// A manifest that an index lists, whatever its media type. The
+    /// repository need not hold it (ADR 3, point 1).
     Manifest(Digest),
 }
 
@@ -397,7 +399,8 @@ impl<'de> Deserialize<'de> for Annotations {
 /// takes a key for a property if both match under Unicode simple case
 /// folding, and takes the last of keys that repeat. Kuramoci refuses a key
 /// that matches a property only under folding, and a property that repeats,
-/// so that it checks the references that clients read (ADR 1, point 4).
+/// so that it checks and records the references that clients read (ADR 1,
+/// point 4, and ADR 3).
 trait FromObject: Sized {
     fn from_object<'de, A: MapAccess<'de>>(map: A) -> Result<Self, A::Error>;
 }

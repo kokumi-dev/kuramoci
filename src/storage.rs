@@ -321,8 +321,8 @@ pub enum PushError {
     /// accept, or a referrer whose descriptor does not fit in a page of the
     /// referrers list on its own.
     ManifestTooLarge,
-    /// The repository does not hold everything the manifest references (ADR 1,
-    /// point 4).
+    /// The repository lacks a blob that the manifest needs (ADR 1, point 4,
+    /// and ADR 3, point 1).
     ManifestBlobUnknown,
     Storage(Error),
 }

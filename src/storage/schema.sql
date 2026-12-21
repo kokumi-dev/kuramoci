@@ -48,8 +48,9 @@ CREATE INDEX manifests_by_subject_and_type
     ON manifests (repository_id, subject, artifact_type, digest)
     WHERE subject IS NOT NULL;
 
--- No foreign key on the target: a cached
--- repository receives manifests before their blobs (ADR 1, point 4).
+-- No foreign key on the target: a cached repository receives manifests before
+-- their blobs (ADR 1, point 4), and an index may list manifests that its
+-- repository lacks (ADR 3, point 2).
 CREATE TABLE manifest_references (
     repository_id INTEGER NOT NULL,
     manifest TEXT NOT NULL,
