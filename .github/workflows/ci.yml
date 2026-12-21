@@ -110,9 +110,23 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: false
+      # The image as shipped, in its own data directory: kuramoci prints the
+      # address to stdout only once it has opened that directory.
+      - run: |
+          docker run --detach --name shipped kuramoci:ci
+          if ! timeout 30 sh -c 'until docker logs shipped 2>/dev/null | grep -q "^listening on "; do sleep 1; done'; then
+            docker logs shipped
+            exit 1
+          fi
+          docker rm --force shipped
       # Without --init, so that kuramoci runs as PID 1 and handles SIGTERM itself.
+      # The data directory is a tmpfs of a fixed size, owned and with the mode
+      # that the Dockerfile gives it, so that the default reserve of 15 % does
+      # not depend on the runner's disk.
       - id: start
-        run: docker run --detach --name kuramoci --publish 127.0.0.1:5000:5000 kuramoci:ci
+        run: >-
+          docker run --detach --name kuramoci --publish 127.0.0.1:5000:5000
+          --tmpfs /var/lib/kuramoci:size=1g,uid=65532,gid=65532,mode=0700 kuramoci:ci
       - run: just conformance
         timeout-minutes: 10 # the suite sets no request timeouts
         env:

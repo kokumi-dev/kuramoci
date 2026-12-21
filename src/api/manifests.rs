@@ -53,6 +53,7 @@ pub async fn put(
     reference: &Reference,
     request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
+    api.store.check_reserve().await.map_err(push_error)?;
     let content_type = content_type(request.headers())?;
     let body = request.into_body();
     let mut writer = api

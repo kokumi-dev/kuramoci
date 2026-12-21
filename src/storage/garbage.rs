@@ -554,7 +554,7 @@ mod tests {
 
     use super::*;
     use crate::reference::{Reference, Tag};
-    use crate::storage::{BlobDelete, DataDir};
+    use crate::storage::{BlobDelete, DataDir, Reserve};
 
     const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
     const INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -838,7 +838,8 @@ mod tests {
         let (dir, data_dir) = open();
         drop(data_dir);
         fs::remove_file(dir.path().join("id")).expect("remove the ID");
-        let data_dir = DataDir::open(dir.path()).expect("open the data directory");
+        let data_dir =
+            DataDir::open(dir.path(), Reserve::Bytes(0)).expect("open the data directory");
         assert!(data_dir.foreign_database().is_some());
         let (store, name) = (data_dir.store(), Name::parse("a").expect("a name"));
         let config = push_config(&store, &name).await;
@@ -852,7 +853,8 @@ mod tests {
 
     fn open() -> (TempDir, DataDir) {
         let dir = tempfile::tempdir().expect("create a data directory");
-        let data_dir = DataDir::open(dir.path()).expect("open the data directory");
+        let data_dir =
+            DataDir::open(dir.path(), Reserve::Bytes(0)).expect("open the data directory");
         (dir, data_dir)
     }
 

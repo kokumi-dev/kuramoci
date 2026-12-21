@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,24 @@ pub const OK: &str = "HTTP/1.1 200 OK";
 /// "Pushing Manifests" asks to accept manifests of 4 megabytes.
 pub const LARGEST_MANIFEST: usize = 4 * 1024 * 1024;
 
-/// On a port of its own choosing, so that tests can run in parallel.
+/// On a port of its own choosing, so that tests can run in parallel. The
+/// reserve of a byte keeps pushes from depending on how full the machine's
+/// disk is, and still has each push check it. A later `--disk-reserve`
+/// replaces it.
 pub fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kuramoci"));
-    command.args(["--listen", "127.0.0.1:0"]);
+    command.args(["--listen", "127.0.0.1:0", "--disk-reserve", "1"]);
     command
+}
+
+/// Held by `memory_is_bounded_by_the_manifest_pushes_in_memory`, which writes
+/// large manifests to a temporary directory and then removes it, and by
+/// `a_patch_stops_at_the_reserve_and_keeps_what_it_wrote`, whose attempts
+/// other writers to that filesystem can spoil. A test that failed while it
+/// held the lock leaves nothing to repair.
+pub fn hold_free_space() -> MutexGuard<'static, ()> {
+    static FREE_SPACE: Mutex<()> = Mutex::new(());
+    FREE_SPACE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Killed on drop.

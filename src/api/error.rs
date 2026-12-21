@@ -28,6 +28,9 @@ pub enum Error {
     /// A blob delete refused because a manifest of the repository references
     /// the blob (ADR 4, point 4).
     BlobReferenced,
+    /// A push refused because free disk space is below the reserve (ADR 2,
+    /// point 6).
+    BelowReserve,
     RequestTimeout,
     Internal,
 }
@@ -120,6 +123,11 @@ impl Error {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "DENIED",
                 "blob referenced by a manifest of the repository",
+            ),
+            Self::BelowReserve => (
+                StatusCode::FORBIDDEN,
+                "DENIED",
+                "pushes are refused while free disk space is below the reserve",
             ),
             // No code fits.
             Self::PageSizeInvalid => return (StatusCode::BAD_REQUEST, None),

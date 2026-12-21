@@ -8,12 +8,15 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
+use crate::storage::Reserve;
+
 /// The text `--help` prints.
 pub const USAGE: &str = "\
 Usage: kuramoci [OPTIONS]
 
 Options:
       --data-dir <PATH>           Directory for content [default: /var/lib/kuramoci]
+      --disk-reserve <BYTES|N%>   Free space below which pushes stop, 0 for none [default: 15%]
       --listen <IP:PORT>          Address to listen on [default: 127.0.0.1:5000]
       --header-timeout <SECONDS>  Time a client has to send request headers [default: 30]
       --body-timeout <SECONDS>    Time a body may pause, or go on after its answer [default: 30]
@@ -35,6 +38,9 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub data_dir: PathBuf,
+    /// Pulls, deletes and garbage collection go on below it (ADR 2, point
+    /// 6).
+    pub disk_reserve: Reserve,
     pub listen: SocketAddr,
     /// Also limits how long a connection may stay idle between requests.
     pub header_timeout: Duration,
@@ -55,6 +61,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             data_dir: PathBuf::from("/var/lib/kuramoci"),
+            // kubelet's default hard eviction starts at 10 % free on a node's
+            // filesystem and at 15 % on its image filesystem, either of which
+            // the data directory may share.
+            disk_reserve: Reserve::Percent(15),
             // Local only, until TLS and authentication exist.
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000),
             // hyper's default.
@@ -95,6 +105,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
                     });
                 }
                 config.data_dir = path.into();
+            }
+            Some("--disk-reserve") => {
+                config.disk_reserve = value(
+                    &mut args,
+                    "--disk-reserve",
+                    "bytes or a percentage below 100%",
+                    |text: String| reserve(&text),
+                )?;
             }
             Some("--listen") => {
                 config.listen = value(&mut args, "--listen", "an IP address and port", Some)?;
@@ -139,6 +157,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
         }
     }
     Ok(Command::Run(config))
+}
+
+/// A number of bytes, or a percentage of the filesystem's size such as `15%`.
+/// A percentage of 100 or more would refuse every push.
+fn reserve(text: &str) -> Option<Reserve> {
+    match text.strip_suffix('%') {
+        Some(percent) => percent
+            .parse()
+            .ok()
+            .filter(|percent| *percent < 100)
+            .map(Reserve::Percent),
+        None => text.parse().ok().map(Reserve::Bytes),
+    }
 }
 
 /// The upper bound keeps a deadline, now plus the timeout, from overflowing.
@@ -229,6 +260,8 @@ mod tests {
         let args = [
             "--data-dir",
             "data",
+            "--disk-reserve",
+            "99%",
             "--listen",
             "[::1]:0",
             "--header-timeout",
@@ -246,6 +279,7 @@ mod tests {
         ];
         let expected = Config {
             data_dir: PathBuf::from("data"),
+            disk_reserve: Reserve::Percent(99),
             listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
             header_timeout: Duration::from_secs(3600),
             body_timeout: Duration::from_secs(1),
@@ -261,6 +295,12 @@ mod tests {
     fn rejects_invalid_values() {
         for args in [
             ["--data-dir", ""],
+            ["--disk-reserve", "100%"],
+            ["--disk-reserve", "-1"],
+            ["--disk-reserve", "-1%"],
+            ["--disk-reserve", "1.5%"],
+            ["--disk-reserve", "10G"],
+            ["--disk-reserve", "%"],
             ["--listen", "localhost:5000"],
             ["--header-timeout", "0"],
             ["--header-timeout", "3601"],
@@ -283,5 +323,27 @@ mod tests {
             parse_args(&["--listen"]),
             Err(UsageError::MissingValue("--listen"))
         );
+    }
+
+    #[test]
+    fn reserves_15_percent_by_default() {
+        let Ok(Command::Run(config)) = parse_args(&[]) else {
+            panic!("no options refused");
+        };
+        assert_eq!(config.disk_reserve, Reserve::Percent(15));
+    }
+
+    #[test]
+    fn parses_a_disk_reserve_in_bytes_or_percent() {
+        for (value, expected) in [
+            ("0", Reserve::Bytes(0)),
+            ("18446744073709551615", Reserve::Bytes(u64::MAX)),
+            ("0%", Reserve::Percent(0)),
+        ] {
+            let Ok(Command::Run(config)) = parse_args(&["--disk-reserve", value]) else {
+                panic!("{value} refused");
+            };
+            assert_eq!(config.disk_reserve, expected);
+        }
     }
 }

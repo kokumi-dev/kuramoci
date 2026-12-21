@@ -149,6 +149,7 @@ fn push_error(err: PushError) -> Error {
         PushError::ManifestInvalid => Error::ManifestInvalid,
         PushError::ManifestTooLarge => Error::ManifestTooLarge,
         PushError::ManifestBlobUnknown => Error::ManifestBlobUnknown,
+        PushError::BelowReserve => Error::BelowReserve,
         PushError::Storage(err) => internal(err),
     }
 }

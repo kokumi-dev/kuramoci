@@ -13,6 +13,7 @@ mod manifests;
 mod memory;
 mod mounts;
 mod referrers;
+mod reserve;
 mod server;
 mod storage;
 mod support;

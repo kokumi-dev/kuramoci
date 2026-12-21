@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::support::{
     CONFIG, Kuramoci, LARGEST_MANIFEST, LAYER, OCI_MANIFEST, TIMEOUT, command, descriptor, header,
-    push_blob, put, sha256,
+    hold_free_space, push_blob, put, sha256,
 };
 
 const SERVED: u64 = 256;
@@ -156,6 +156,7 @@ fn assert_bodies_are_bounded(chunk: &[u8], count: usize) {
 /// explains.
 #[test]
 fn memory_is_bounded_by_the_manifest_pushes_in_memory() {
+    let _free_space = hold_free_space();
     let data_dir = tempfile::tempdir().expect("create a data directory");
     let mut command = command();
     command

@@ -83,7 +83,7 @@ impl Store {
         Ok(ManifestWriter {
             store: self.clone(),
             id,
-            file: Batched::new(file, path),
+            file: Batched::new(file, path, &self.0.space),
             received: 0,
         })
     }
@@ -195,7 +195,7 @@ impl ManifestWriter {
         if self.received > MAX_SIZE {
             return Err(PushError::ManifestTooLarge);
         }
-        Ok(self.file.write(data).await?)
+        self.file.write(data).await
     }
 
     /// Checks the content and stores it in one transaction (ADR 1, point 1).

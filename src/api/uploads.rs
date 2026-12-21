@@ -15,12 +15,14 @@ use crate::storage::{BlobWriter, Chunk};
 /// "Pushing a blob monolithically", "Pushing a blob in chunks" and
 /// "Mounting a blob from another repository". With `mount`, the request is a
 /// mount, and neither a `digest` nor the body is used. Without either, it
-/// starts a session.
+/// starts a session. Below the reserve, a mount is refused too: it writes a
+/// row, and one that fails starts a session.
 pub async fn start(
     api: &Api,
     name: &Name,
     request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
+    api.store.check_reserve().await.map_err(push_error)?;
     let query = request.uri().query();
     if let Some(digest) = query::get(query, "mount") {
         return mount(api, name, &digest, query::get(query, "from").as_deref()).await;
@@ -93,6 +95,7 @@ pub async fn append(
     id: &UploadId,
     request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
+    api.store.check_reserve().await.map_err(push_error)?;
     let (range, body) = range_and_body(request)?;
     let mut chunk = api
         .store
@@ -112,6 +115,7 @@ pub async fn finish(
     id: &UploadId,
     request: Request<RequestBody>,
 ) -> Result<Response<Body>, Error> {
+    api.store.check_reserve().await.map_err(push_error)?;
     let digest = query::get(request.uri().query(), "digest")
         .and_then(|digest| Digest::parse(&digest))
         .ok_or(Error::DigestInvalid)?;
@@ -150,12 +154,12 @@ async fn receive_chunk(
 ) -> Result<u64, Error> {
     let received: Result<(), Error> = async {
         while let Some(data) = next_data(&mut body, timeout, Error::UploadInvalid).await? {
-            chunk.write(data).await.map_err(internal)?;
+            chunk.write(data).await.map_err(push_error)?;
         }
         Ok(())
     }
     .await;
-    let offset = chunk.commit().await.map_err(internal);
+    let offset = chunk.commit().await.map_err(push_error);
     received?;
     offset
 }
@@ -174,7 +178,7 @@ async fn receive(
     timeout: Duration,
 ) -> Result<(), Error> {
     while let Some(data) = next_data(&mut body, timeout, Error::UploadInvalid).await? {
-        writer.write(data).await.map_err(internal)?;
+        writer.write(data).await.map_err(push_error)?;
     }
     Ok(())
 }

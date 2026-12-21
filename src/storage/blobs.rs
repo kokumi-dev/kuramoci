@@ -632,11 +632,11 @@ impl BlobWriter {
             name: name.clone(),
             digest: digest.clone(),
             upload,
-            content: Batched::new(content, path),
+            content: Batched::new(content, path, &store.0.space),
         }
     }
 
-    pub async fn write(&mut self, data: Bytes) -> Result<(), Error> {
+    pub async fn write(&mut self, data: Bytes) -> Result<(), PushError> {
         self.content.write(data).await
     }
 
@@ -824,7 +824,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::storage::DataDir;
+    use crate::storage::{DataDir, Reserve};
 
     /// A publish commits its row under the digest lock. One that does so
     /// after a delete removed the last row of the digest, while the delete
@@ -833,7 +833,8 @@ mod tests {
     #[tokio::test]
     async fn a_delete_keeps_a_file_that_a_publish_names_while_it_waits() {
         let dir = tempfile::tempdir().expect("create a data directory");
-        let data_dir = DataDir::open(dir.path()).expect("open the data directory");
+        let data_dir =
+            DataDir::open(dir.path(), Reserve::Bytes(0)).expect("open the data directory");
         let store = data_dir.store();
         let [a, b] = ["a", "b"].map(|name| Name::parse(name).expect("a name"));
         let digest = Digest::sha256(b"content");
