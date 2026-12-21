@@ -21,7 +21,8 @@ Run `just verify` before you push. It runs the checks of the CI `rust`,
 `cargo-deny` and `typos` jobs, with warnings counted as errors. After changing `.github/`, also run
 `just zizmor`.
 
-CI also runs the OCI conformance suite and fails when its results differ from
+CI also runs the OCI conformance suite, against the binary and against the
+container image, and fails when the results differ from
 `tests/conformance-results.yaml`. If your change makes a conformance test pass
 or fail, run `just conformance` and update that file as its output says.
 
