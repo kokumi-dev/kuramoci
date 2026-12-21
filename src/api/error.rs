@@ -22,6 +22,8 @@ pub enum Error {
     UploadInvalid,
     SizeInvalid,
     OutOfOrder,
+    /// An `n` of "Listing Tags" that is not a non-negative integer.
+    PageSizeInvalid,
     MethodNotAllowed(&'static str),
     RequestTimeout,
     Internal,
@@ -109,6 +111,8 @@ impl Error {
                 "UNSUPPORTED",
                 "the operation is unsupported",
             ),
+            // No code fits.
+            Self::PageSizeInvalid => return (StatusCode::BAD_REQUEST, None),
             Self::RequestTimeout => return (StatusCode::REQUEST_TIMEOUT, None),
             Self::Internal => return (StatusCode::INTERNAL_SERVER_ERROR, None),
         };
