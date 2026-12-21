@@ -27,6 +27,15 @@ pub(super) const MAX_SIZE: u64 = 4 * 1024 * 1024;
 /// only once its content has arrived, and then does only local work: it reads,
 /// checks and stores the content. The database stores one manifest at a time,
 /// and two let one push be read and parsed while another is stored.
+///
+/// A build that uses glibc should run with `MALLOC_ARENA_MAX=1`, or its memory
+/// grows beyond what this bound allows. glibc lets threads allocate from
+/// arenas of their own, up to eight per CPU on 64-bit systems. Once it has
+/// freed a block of a manifest's size, it takes the next such blocks from
+/// these arenas rather than mapping them, and keeps them there once freed.
+/// Pushes run on whichever blocking threads are free, so the blocks that the
+/// arenas keep add up. The image is a static musl build, and musl maps each
+/// block of a manifest's size on its own and unmaps it once freed.
 pub(super) const IN_MEMORY: usize = 2;
 
 /// A manifest as a pull finds it, without its content.

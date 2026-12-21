@@ -5,7 +5,10 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::support::{Kuramoci, TIMEOUT, sha256};
+use crate::support::{
+    CONFIG, Kuramoci, LARGEST_MANIFEST, LAYER, OCI_MANIFEST, TIMEOUT, command, descriptor, header,
+    push_blob, put, sha256,
+};
 
 const SERVED: u64 = 256;
 /// Fewer than the listen backlog of 128, so that every one is queued.
@@ -22,12 +25,42 @@ const BATCH: usize = 128 * 1024;
 /// hyper's default `max_buf_size`: the most it reserves in its read buffer for
 /// one read. A read fills whatever room the buffer has, which can be more.
 const MAX_BUF_SIZE: usize = 8 * 1024 + 100 * 4 * 1024;
-/// A body of small frames holds at most a batch. Its connection holds hyper's
-/// read buffer, which can grow to twice `MAX_BUF_SIZE` as it doubles, and its
-/// task and socket state.
+/// A body holds at most a batch and the frame being written, a part of
+/// hyper's read buffer. Its connection holds that buffer, which can grow to
+/// twice `MAX_BUF_SIZE` as it doubles, and its task and socket state.
 const PER_BODY_KIB: u64 = ((BATCH + 2 * MAX_BUF_SIZE) / 1024) as u64 + 16;
 /// Enough that what the bodies hold outweighs `FIXED_KIB`.
 const BODIES: u64 = 16;
+
+/// Manifest pushes that hold a manifest in memory at once, `IN_MEMORY` in
+/// `src/storage/manifests.rs`.
+const MANIFESTS_IN_MEMORY: u64 = 2;
+const MANIFEST_KIB: u64 = (LARGEST_MANIFEST / 1024) as u64;
+/// Parsing a referrer whose annotations fill it holds its content and up to
+/// four copies of the annotations at once. `serde_json` copies a string with
+/// an escape into a buffer, which it keeps until it has parsed the manifest,
+/// and makes a string of that. Kuramoci writes the string as JSON and adds
+/// that to the JSON of all annotations.
+const PARSING_KIB: u64 = 5 * MANIFEST_KIB;
+/// Storing it holds its content, the descriptor that lists it, which copies
+/// the annotations, SQLite's copies of both, and the record built of them.
+const STORING_KIB: u64 = 6 * MANIFEST_KIB;
+/// The database stores one manifest at a time, so one push in memory stores
+/// while the others parse at most.
+const MANIFESTS_KIB: u64 = STORING_KIB + (MANIFESTS_IN_MEMORY - 1) * PARSING_KIB;
+/// With one arena, glibc takes blocks of a manifest's size from its heap once
+/// it has freed one, and the gaps that freed blocks leave do not always fit
+/// the next ones. Allowed as much again as the pushes in memory hold.
+const ALLOCATOR_KIB: u64 = MANIFESTS_KIB;
+/// The page cache of the connection that writes, `cache_size` in
+/// `src/storage/database.rs`.
+const SQLITE_CACHE_KIB: u64 = 2000;
+/// Concurrent manifest pushes. Enough that without the bound, the pushes that
+/// wait for the database, each holding its content and its descriptor, would
+/// hold more than the budget.
+const PUSHES: u64 = 8 * MANIFESTS_IN_MEMORY;
+/// So that memory the allocator keeps instead of reusing adds up.
+const ROUNDS: usize = 4;
 
 /// Clients that send headers just under the limit and never finish them make
 /// `kuramoci` hold the most memory it can for headers. That memory grows with
@@ -111,15 +144,87 @@ fn assert_bodies_are_bounded(chunk: &[u8], count: usize) {
     assert!(used <= budget, "uses {used} KiB, budget {budget} KiB");
 }
 
+/// Rounds of `PUSHES` concurrent pushes of referrers that an annotation fills,
+/// the part of a manifest that a push copies most. The peak of `kuramoci`
+/// grows with the pushes that hold a manifest in memory, not with those that
+/// wait for them. The peak after the last round also bounds the memory
+/// resident then, and memory that is not reused from round to round adds up
+/// in it.
+///
+/// Tests run glibc builds. Without `MALLOC_ARENA_MAX=1`, glibc's arenas keep
+/// blocks of every round, as `IN_MEMORY` in `src/storage/manifests.rs`
+/// explains.
+#[test]
+fn memory_is_bounded_by_the_manifest_pushes_in_memory() {
+    let data_dir = tempfile::tempdir().expect("create a data directory");
+    let mut command = command();
+    command
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .env("MALLOC_ARENA_MAX", "1");
+    let kuramoci = Kuramoci::spawn(command);
+    push_blob(&kuramoci, "a", REFERRER_CONFIG);
+    push_blob(&kuramoci, "a", REFERRER_LAYER);
+    let idle = rss_kib(&kuramoci);
+    for round in 0..ROUNDS {
+        push_large_referrers(&kuramoci, round);
+    }
+
+    let peak = status_kib(&kuramoci, "VmHWM").saturating_sub(idle);
+    let budget =
+        MANIFESTS_KIB + ALLOCATOR_KIB + SQLITE_CACHE_KIB + PUSHES * PER_BODY_KIB + FIXED_KIB;
+    assert!(peak <= budget, "peaks at {peak} KiB, budget {budget} KiB");
+}
+
+const REFERRER_CONFIG: &[u8] = b"{}";
+const REFERRER_LAYER: &[u8] = b"layer";
+const SUBJECT: &[u8] = b"subject";
+
+/// Pushes `PUSHES` referrers at once, each new to `kuramoci`, so that it
+/// stores each. By digest, so that it accepts one only if all of it arrived.
+fn push_large_referrers(kuramoci: &Kuramoci, round: usize) {
+    thread::scope(|scope| {
+        for push in 0..PUSHES {
+            scope.spawn(move || {
+                let manifest = large_referrer(&format!("{round}.{push}"));
+                let digest = sha256(&manifest);
+                let put = put(kuramoci, "a", &digest, Some(OCI_MANIFEST), &manifest);
+                assert_eq!(put.status(), 201, "{}", String::from_utf8_lossy(put.body()));
+                assert_eq!(header(&put, "oci-subject"), sha256(SUBJECT));
+            });
+        }
+    });
+}
+
+/// A referrer of `LARGEST_MANIFEST` bytes, nearly all of them in an
+/// annotation that starts with `seed`. It ends with an escape, so that
+/// `serde_json` copies it.
+fn large_referrer(seed: &str) -> Vec<u8> {
+    let start = format!(
+        r#"{{"schemaVersion":2,"mediaType":"{OCI_MANIFEST}","config":{},"layers":[{}],"subject":{},"annotations":{{"pad":"{seed}"#,
+        descriptor(CONFIG, REFERRER_CONFIG),
+        descriptor(LAYER, REFERRER_LAYER),
+        descriptor(OCI_MANIFEST, SUBJECT),
+    );
+    let end = r#"\""}}"#;
+    let pad = "a".repeat(LARGEST_MANIFEST - start.len() - end.len());
+    [start.as_bytes(), pad.as_bytes(), end.as_bytes()].concat()
+}
+
 /// The resident set size of `kuramoci`.
 fn rss_kib(kuramoci: &Kuramoci) -> u64 {
+    status_kib(kuramoci, "VmRSS")
+}
+
+/// A field of the status of `kuramoci` that /proc gives in kB.
+fn status_kib(kuramoci: &Kuramoci, field: &str) -> u64 {
     let status = fs::read_to_string(format!("/proc/{}/status", kuramoci.pid()))
         .expect("read the status of kuramoci");
     status
         .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
         .and_then(|value| value.trim().strip_suffix(" kB")?.parse().ok())
-        .expect("VmRSS in kB")
+        .unwrap_or_else(|| panic!("{field} in kB"))
 }
 
 /// Waits until `kuramoci` has read everything sent on `read` connections, and
