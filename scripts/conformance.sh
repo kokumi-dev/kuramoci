@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
 # Builds and starts kuramoci, runs the OCI distribution conformance suite
 # against it and compares the results with tests/conformance-results.yaml.
+# If OCI_REGISTRY is set, it tests the registry on plain HTTP there instead
+# of building and starting kuramoci, for example a container of the image.
 #
 # OCI_* environment variables override the defaults below, see
 # https://github.com/opencontainers/distribution-spec/tree/main/conformance
 set -euo pipefail
 
 commit=97274622c11112caa21efb8c52acca3c6b8fa7f1
-address=127.0.0.1:5000
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 GOBIN="$PWD/target/conformance" go install \
     "github.com/opencontainers/distribution-spec/conformance@$commit"
-cargo build --locked
 rm -rf target/conformance/results target/conformance/data
 
-target/debug/kuramoci --listen "$address" --data-dir target/conformance/data &
-pid=$!
-trap 'kill "$pid"' EXIT
-# Wait until kuramoci accepts connections.
-curl -fsS --retry 5 --retry-delay 1 --retry-connrefused -o /dev/null "http://$address/v2/"
+if [[ -z ${OCI_REGISTRY:-} ]]; then
+    cargo build --locked
+    OCI_REGISTRY=127.0.0.1:5000
+    target/debug/kuramoci --listen "$OCI_REGISTRY" --data-dir target/conformance/data &
+    pid=$!
+    trap 'kill "$pid"' EXIT
+else
+    echo "testing the registry at $OCI_REGISTRY; kuramoci is neither built nor started" >&2
+fi
+# Wait until the registry answers. Until a container listens, Docker accepts
+# connections to its published port and resets them.
+curl -fsS --retry 5 --retry-delay 1 --retry-all-errors -o /dev/null "http://$OCI_REGISTRY/v2/"
 
-export OCI_REGISTRY="$address" OCI_RESULTS_DIR=target/conformance/results
+export OCI_REGISTRY OCI_RESULTS_DIR=target/conformance/results
 export OCI_TLS="${OCI_TLS:-disabled}" OCI_VERSION="${OCI_VERSION:-1.1}"
 
 # The suite's exit status says nothing here: it fails while any test fails,
