@@ -16,6 +16,7 @@ fn help_lists_the_options() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     for option in [
         "--data-dir",
+        "--disk-reserve",
         "--listen",
         "--header-timeout",
         "--body-timeout",

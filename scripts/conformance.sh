@@ -18,7 +18,10 @@ rm -rf target/conformance/results target/conformance/data
 if [[ -z ${OCI_REGISTRY:-} ]]; then
     cargo build --locked
     OCI_REGISTRY=127.0.0.1:5000
-    target/debug/kuramoci --listen "$OCI_REGISTRY" --data-dir target/conformance/data &
+    # A reserve of a byte keeps the results from depending on how full the
+    # disk is, and still has each push check it.
+    target/debug/kuramoci --listen "$OCI_REGISTRY" --data-dir target/conformance/data \
+        --disk-reserve 1 &
     pid=$!
     trap 'kill "$pid"' EXIT
 else

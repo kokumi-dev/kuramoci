@@ -8,6 +8,7 @@ mod locks;
 mod manifests;
 mod recovery;
 mod referrers;
+mod reserve;
 mod tags;
 mod uploads;
 
@@ -29,6 +30,8 @@ use garbage::RecentRoots;
 use locks::Locks;
 pub use manifests::{ManifestWriter, StoredManifest};
 pub use referrers::ReferrerPage;
+pub use reserve::Reserve;
+use reserve::Space;
 pub use uploads::Chunk;
 use uploads::LastUse;
 
@@ -50,7 +53,7 @@ pub struct DataDir {
 }
 
 impl DataDir {
-    pub fn open(path: &Path) -> Result<Self, Error> {
+    pub fn open(path: &Path, reserve: Reserve) -> Result<Self, Error> {
         // The bundled SQLite reads a path that starts with `file:` as a URI.
         let path = &path::absolute(path).map_err(Error::io("resolve", path))?;
         create_dir(path)?;
@@ -84,6 +87,7 @@ impl DataDir {
                 last_use,
                 recent: Arc::default(),
                 manifests_in_memory: Semaphore::new(manifests::IN_MEMORY),
+                space: Space::new(path, reserve),
             })),
         })
     }
@@ -117,6 +121,7 @@ struct Shared {
     recent: Arc<RecentRoots>,
     /// Manifest pushes whose content is in memory.
     manifests_in_memory: Semaphore,
+    space: Space,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -331,6 +336,8 @@ pub enum PushError {
     /// The repository lacks a blob that the manifest needs (ADR 1, point 4,
     /// and ADR 3, point 1).
     ManifestBlobUnknown,
+    /// Free disk space is below the reserve (ADR 2, point 6).
+    BelowReserve,
     Storage(Error),
 }
 

@@ -13,6 +13,7 @@ use hyper::body::Bytes;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::locks::Guard;
+use super::reserve::Space;
 use super::{Error, PushError, Store, UPLOADS, blocking, discard, sync_dir, unpoisoned};
 use crate::reference::{Name, UploadId};
 
@@ -86,7 +87,7 @@ impl Store {
             store: self.clone(),
             id: id.clone(),
             committed,
-            file: Batched::new(file, self.upload_path(id)),
+            file: Batched::new(file, self.upload_path(id), &self.0.space),
             lock,
         })
     }
@@ -209,18 +210,21 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    pub async fn write(&mut self, data: Bytes) -> Result<(), Error> {
+    pub async fn write(&mut self, data: Bytes) -> Result<(), PushError> {
         self.file.write(data).await
     }
 
     /// Syncs what reached the file in full and commits where it ends as the
     /// session's offset, which it returns. A chunk is acknowledged only after
     /// this, and a request that breaks off calls it too, so that the client
-    /// can resume (ADR 1, point 3). Called once per chunk.
-    pub async fn commit(&mut self) -> Result<u64, Error> {
+    /// can resume (ADR 1, point 3). A last batch that is refused or fails to
+    /// write is dropped, and its error returned after the commit. Called once
+    /// per chunk.
+    pub async fn commit(&mut self) -> Result<u64, PushError> {
+        let flushed = self.file.flush().await;
         let file = self.file.finish().await?;
         if self.file.written() == 0 {
-            return Ok(self.committed);
+            return flushed.map(|()| self.committed);
         }
         let end = self.committed + self.file.written();
         let path = self.store.upload_path(&self.id);
@@ -239,7 +243,7 @@ impl Chunk {
             })
             .await?;
         self.committed = end;
-        Ok(end)
+        flushed.map(|()| end)
     }
 
     /// The session, still locked, and its committed offset, for the PUT that
@@ -255,12 +259,16 @@ impl Chunk {
 /// part of it is either copied into one reused buffer or written as it is, as
 /// `write` describes. A body then holds at most a batch and the frame being
 /// written, however its bytes arrive.
+///
+/// Each write first checks the reserve, so that a large body stops at it
+/// (ADR 2, point 6). What reached the target before stays.
 #[derive(Debug)]
 pub(super) struct Batched<W> {
     /// `None` once `finish` took it, or a blocking task that had it was
     /// interrupted.
     target: Option<W>,
     path: PathBuf,
+    space: Space,
     /// What is not written yet. Allocated at the first frame that is copied,
     /// with room for a batch, it moves to each blocking write and back.
     batch: Vec<u8>,
@@ -269,10 +277,11 @@ pub(super) struct Batched<W> {
 }
 
 impl<W: Write + Send + 'static> Batched<W> {
-    pub(super) fn new(target: W, path: PathBuf) -> Self {
+    pub(super) fn new(target: W, path: PathBuf, space: &Space) -> Self {
         Self {
             target: Some(target),
             path,
+            space: space.clone(),
             batch: Vec::new(),
             written: 0,
         }
@@ -281,7 +290,7 @@ impl<W: Write + Send + 'static> Batched<W> {
     /// What is left of a frame is written as it is if it is at least a batch
     /// and the batch is empty. Otherwise it is copied, up to the room left in
     /// the batch, and the batch is written once it is full.
-    pub(super) async fn write(&mut self, mut data: Bytes) -> Result<(), Error> {
+    pub(super) async fn write(&mut self, mut data: Bytes) -> Result<(), PushError> {
         while !data.is_empty() {
             if self.batch.is_empty() && data.len() >= BATCH {
                 self.write_out(data).await?;
@@ -304,15 +313,15 @@ impl<W: Write + Send + 'static> Batched<W> {
     }
 
     /// Writes what is left, frees the batch and gives the target back.
-    pub(super) async fn finish(&mut self) -> Result<W, Error> {
+    pub(super) async fn finish(&mut self) -> Result<W, PushError> {
         self.flush().await?;
         self.batch = Vec::new();
-        self.target.take().ok_or(Error::Interrupted)
+        Ok(self.target.take().ok_or(Error::Interrupted)?)
     }
 
-    /// A batch that fails to write is dropped, so that `finish` does not
-    /// write it again after what may have reached the target.
-    async fn flush(&mut self) -> Result<(), Error> {
+    /// A batch that is refused or fails to write is dropped, so that `finish`
+    /// does not write it again after what may have reached the target.
+    async fn flush(&mut self) -> Result<(), PushError> {
         if self.batch.is_empty() {
             return Ok(());
         }
@@ -323,19 +332,21 @@ impl<W: Write + Send + 'static> Batched<W> {
         Ok(())
     }
 
-    /// Writes `data` on a blocking thread and gives it back.
-    async fn write_out<D>(&mut self, data: D) -> Result<D, Error>
+    /// Checks the reserve and writes `data` on a blocking thread, and gives
+    /// `data` back.
+    async fn write_out<D>(&mut self, data: D) -> Result<D, PushError>
     where
         D: AsRef<[u8]> + Send + 'static,
     {
         let mut target = self.target.take().ok_or(Error::Interrupted)?;
+        let space = self.space.clone();
         let (target, data, written) = blocking(move || {
-            let written = target.write_all(data.as_ref());
+            let written = space.check().map(|()| target.write_all(data.as_ref()));
             (target, data, written)
         })
         .await?;
         self.target = Some(target);
-        written.map_err(Error::io("write", &self.path))?;
+        written?.map_err(Error::io("write", &self.path))?;
         self.written += data.as_ref().len() as u64;
         Ok(data)
     }
@@ -434,7 +445,11 @@ impl LastUse {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::reference::{Digest, Reference};
+    use crate::storage::{DataDir, Reserve};
 
     /// Keeps what it is given, and the size of each write.
     #[derive(Debug, Default)]
@@ -459,12 +474,18 @@ mod tests {
         }
     }
 
+    /// With a reserve of zero, which turns the check off.
+    fn unchecked(target: Writes) -> Batched<Writes> {
+        let space = Space::new(Path::new(""), Reserve::Bytes(0));
+        Batched::new(target, PathBuf::new(), &space)
+    }
+
     /// A byte, a frame that fills the batch and leaves a byte over, a frame
     /// that fills it and leaves more than a batch over, and the rest.
     #[tokio::test]
     async fn writes_full_batches_and_large_frames_as_they_are() {
         let content: Vec<u8> = (0..=u8::MAX).cycle().take(4 * BATCH).collect();
-        let mut batched = Batched::new(Writes::default(), PathBuf::new());
+        let mut batched = unchecked(Writes::default());
         for frame in [
             0..1,
             1..BATCH + 1,
@@ -481,13 +502,67 @@ mod tests {
         assert_eq!(batched.written(), content.len() as u64);
     }
 
+    /// The last batch, refused at the commit, is dropped, and the batch
+    /// before it committed all the same.
+    #[tokio::test]
+    async fn commits_what_was_written_before_a_last_batch_that_is_refused() {
+        let dir = tempfile::tempdir().expect("create a data directory");
+        let data_dir =
+            DataDir::open(dir.path(), Reserve::Bytes(0)).expect("open the data directory");
+        let store = data_dir.store();
+        let name = Name::parse("a").expect("a name");
+        let id = store.start_upload(&name).await.expect("start an upload");
+        let mut chunk = store
+            .append_upload(&name, &id, None)
+            .await
+            .expect("open the session");
+        chunk
+            .write(Bytes::from(vec![0; BATCH]))
+            .await
+            .expect("write a batch");
+        chunk
+            .write(Bytes::from_static(b"0"))
+            .await
+            .expect("copy a byte");
+        chunk.file.space = Space::new(dir.path(), Reserve::Bytes(u64::MAX));
+        assert!(matches!(chunk.commit().await, Err(PushError::BelowReserve)));
+        drop(chunk);
+        let offset = store
+            .upload_offset(&name, &id)
+            .await
+            .expect("read the offset");
+        assert_eq!(offset, Some(BATCH as u64));
+    }
+
+    /// Blob and manifest bodies are checked before each batch too.
+    #[tokio::test]
+    async fn refuses_a_batch_of_a_blob_or_a_manifest_below_the_reserve() {
+        let dir = tempfile::tempdir().expect("create a data directory");
+        let data_dir =
+            DataDir::open(dir.path(), Reserve::Bytes(u64::MAX)).expect("open the data directory");
+        let store = data_dir.store();
+        let name = Name::parse("a").expect("a name");
+        let digest = Digest::sha256(b"");
+        let batch = Bytes::from(vec![0; BATCH]);
+        let mut blob = store.upload(&name, &digest).await.expect("start a blob");
+        let written = blob.write(batch.clone()).await;
+        assert!(matches!(written, Err(PushError::BelowReserve)));
+        let reference = Reference::Digest(digest);
+        let mut manifest = store
+            .start_manifest_push(&reference, BATCH as u64)
+            .await
+            .expect("start a manifest");
+        let written = manifest.write(batch).await;
+        assert!(matches!(written, Err(PushError::BelowReserve)));
+    }
+
     #[tokio::test]
     async fn drops_a_batch_that_fails_to_write() {
         let failing = Writes {
             fail: true,
             ..Writes::default()
         };
-        let mut batched = Batched::new(failing, PathBuf::new());
+        let mut batched = unchecked(failing);
         let frame = Bytes::from(vec![0; BATCH]);
         batched.write(frame.slice(..1)).await.expect("copy a frame");
         assert!(batched.write(frame).await.is_err());

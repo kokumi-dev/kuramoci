@@ -35,7 +35,7 @@ fn main() -> ExitCode {
 /// Runs the registry until it receives SIGINT or SIGTERM.
 fn run(config: &Config) -> Result<ExitCode, Box<dyn Error>> {
     // Before listening: the clean-up must be done when a request arrives.
-    let data_dir = DataDir::open(&config.data_dir)?;
+    let data_dir = DataDir::open(&config.data_dir, config.disk_reserve)?;
     if let Some(database) = data_dir.foreign_database() {
         report(&format!(
             "{} does not belong to its data directory, so no blob file is deleted, and files \
