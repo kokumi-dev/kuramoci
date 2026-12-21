@@ -21,16 +21,31 @@ CREATE TABLE blobs (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX blobs_by_digest ON blobs (digest);
 
+-- A manifest with a subject also keeps the descriptor that lists it among the
+-- referrers of the subject, so that a listing need not parse its content.
+-- SQLite stores the columns of a row in the order declared here, and the part
+-- of a row that does not fit in its page goes to a linked list of overflow
+-- pages: a column stored there is reached only by reading through the pages
+-- of the columns before it. Content comes last, so that a listing reads the
+-- descriptors without reading through contents. In turn, a pull of a referrer
+-- whose descriptor overflows reads through the descriptor for each chunk of
+-- the content that it sends.
 CREATE TABLE manifests (
     repository_id INTEGER NOT NULL REFERENCES repositories,
     digest TEXT NOT NULL,
     media_type TEXT NOT NULL,
-    content BLOB NOT NULL,
     subject TEXT,
     artifact_type TEXT,
-    PRIMARY KEY (repository_id, digest)
+    descriptor BLOB,
+    content BLOB NOT NULL,
+    PRIMARY KEY (repository_id, digest),
+    CHECK ((subject IS NULL) = (descriptor IS NULL))
 ) STRICT;
-CREATE INDEX manifests_by_subject ON manifests (repository_id, subject, artifact_type)
+-- Referrers are listed in the order of their digests, all or by artifactType.
+CREATE INDEX manifests_by_subject ON manifests (repository_id, subject, digest)
+    WHERE subject IS NOT NULL;
+CREATE INDEX manifests_by_subject_and_type
+    ON manifests (repository_id, subject, artifact_type, digest)
     WHERE subject IS NOT NULL;
 
 -- No foreign key on the target: a cached

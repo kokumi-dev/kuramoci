@@ -9,6 +9,7 @@ mod manifests;
 #[cfg(target_os = "linux")]
 mod memory;
 mod mounts;
+mod referrers;
 mod server;
 mod storage;
 mod support;

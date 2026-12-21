@@ -37,29 +37,6 @@ fn paths_outside_the_api_answer_404() {
     }
 }
 
-/// Until the endpoints are implemented.
-#[test]
-fn valid_requests_answer_name_unknown() {
-    let kuramoci = Kuramoci::start(&[]);
-    let requests = [
-        ("GET", format!("/v2/{NAME}/referrers/{DIGEST}")),
-        ("HEAD", format!("/v2/{NAME}/referrers/{DIGEST}")),
-        (
-            "GET",
-            format!("/v2/{NAME}/referrers/{DIGEST}?artifactType=a%2Fb"),
-        ),
-    ];
-    let name_unknown = error("NAME_UNKNOWN", "repository name not known to registry");
-    for (method, path) in requests {
-        let response = send(&kuramoci, method, &path);
-        assert_eq!(response.status(), 404, "{method} {path}");
-        let content_type = &response.headers()["content-type"];
-        assert_eq!(content_type, "application/json", "{method} {path}");
-        let body = if method == "HEAD" { "" } else { &name_unknown };
-        assert_eq!(response.body(), body, "{method} {path}");
-    }
-}
-
 /// The `Allow` header also shows which endpoint a path was read as.
 #[test]
 fn other_methods_answer_405_with_allow() {
@@ -102,6 +79,9 @@ fn other_methods_answer_405_with_allow() {
 fn rejects_invalid_names_tags_and_digests() {
     let kuramoci = Kuramoci::start(&[]);
     let short_sha512 = format!("/v2/a/blobs/{}", DIGEST.replace("sha256", "sha512"));
+    // Kuramoci accepts digests of up to 255 characters.
+    let longest = format!("/v2/a/blobs/a:{}", "b".repeat(253));
+    let too_long = format!("{longest}b");
     let name_invalid = error("NAME_INVALID", "invalid repository name");
     let tag_invalid = error("MANIFEST_INVALID", "invalid tag");
     let digest_invalid = error("DIGEST_INVALID", "invalid digest");
@@ -121,6 +101,7 @@ fn rejects_invalid_names_tags_and_digests() {
             &digest_invalid,
         ),
         ("GET", &short_sha512, &digest_invalid),
+        ("GET", &too_long, &digest_invalid),
         ("GET", "/v2/a/referrers/latest", &digest_invalid),
     ];
     for (method, path, body) in requests {
@@ -137,7 +118,9 @@ fn rejects_invalid_names_tags_and_digests() {
     }
     // "Digests" asks to accept other algorithms that match the grammar.
     let other_algorithm = "/v2/a/blobs/sha256+b64u:LCa0a2j_xo_5m0U8HTBBNBNCLXBkg7-g-YpeiGJm564";
-    assert_eq!(send(&kuramoci, "GET", other_algorithm).status(), 404);
+    for path in [other_algorithm, &longest] {
+        assert_eq!(send(&kuramoci, "GET", path).status(), 404, "{path}");
+    }
 }
 
 fn send(kuramoci: &Kuramoci, method: &str, path: &str) -> Response<String> {

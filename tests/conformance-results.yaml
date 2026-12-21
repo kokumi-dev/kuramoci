@@ -18,12 +18,12 @@ apis:
   Manifest get by tag: Pass
   Manifest head by digest: Pass
   Manifest head by tag: Pass
-  Manifest put by digest: FAIL
-  Manifest put by tag: FAIL
-  Manifest put with subject: FAIL
+  Manifest put by digest: Pass
+  Manifest put by tag: Pass
+  Manifest put with subject: Pass
   Manifest put with tag params: Disabled
   Ping: Pass
-  Referrers: FAIL
+  Referrers: Pass
   Tag delete: Skip
   Tag delete atomic: Skip
   Tag listing: Pass
@@ -31,7 +31,7 @@ data:
   Artifact: Pass
   Artifact Index: Pass
   Artifact without Layers: Pass
-  Artifacts with Subject: FAIL
+  Artifacts with Subject: Pass
   Bad Digest Image: Pass
   Blobs sha256: Pass
   Blobs sha512: Pass
@@ -43,9 +43,9 @@ data:
   Image Uncompressed: Pass
   Image with Large Manifest: Pass
   Index: Pass
-  Index with Subject: FAIL
+  Index with Subject: Pass
   Invalid Manifest Digest: Pass
-  Missing Subject: FAIL
+  Missing Subject: Pass
   Nested Index: Pass
   No Layers: Pass
   Non-distributable Layers: Pass

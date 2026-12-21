@@ -222,6 +222,8 @@ pub fn push_blob(kuramoci: &Kuramoci, repository: &str, content: &[u8]) -> Strin
 }
 
 pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 pub const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 pub const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 
@@ -302,6 +304,13 @@ pub fn read(response: Response<ureq::Body>) -> Response<Vec<u8>> {
     let (parts, mut body) = response.into_parts();
     let body = body.read_to_vec().expect("read the body");
     Response::from_parts(parts, body)
+}
+
+/// The URI reference of a `Link` header with `rel="next"`.
+pub fn link_target(link: &str) -> &str {
+    link.strip_prefix('<')
+        .and_then(|link| link.strip_suffix(r#">; rel="next""#))
+        .unwrap_or_else(|| panic!("unexpected Link header {link:?}"))
 }
 
 /// Empty if the header is missing.

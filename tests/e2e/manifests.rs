@@ -10,13 +10,11 @@ use serde_json::{Map, Value, json};
 use ureq::http::Response;
 
 use crate::support::{
-    CONFIG, Kuramoci, LARGEST_MANIFEST, LAYER, NAME, OCI_MANIFEST, TIMEOUT, assert_blob_unknown,
-    database, descriptor, error, header, push_blob, push_image, put, read_status_line,
-    repositories, send, send_part, sha256, sha512, uploads, wait_until,
+    CONFIG, DOCKER_MANIFEST, Kuramoci, LARGEST_MANIFEST, LAYER, NAME, OCI_INDEX, OCI_MANIFEST,
+    TIMEOUT, assert_blob_unknown, database, descriptor, error, header, push_blob, push_image, put,
+    read_status_line, repositories, send, send_part, sha256, sha512, uploads, wait_until,
 };
 
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 
 #[test]

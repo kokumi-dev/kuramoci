@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use ureq::http::Response;
 
 use crate::support::{
-    Kuramoci, NAME, OCI_MANIFEST, error, header, push_blob, push_image, put, send,
+    Kuramoci, NAME, OCI_MANIFEST, error, header, link_target, push_blob, push_image, put, send,
 };
 
 /// In Kuramoci's order: case-insensitive, as "Listing Tags" asks, with letters
@@ -233,13 +233,6 @@ fn set_last(kuramoci: &Kuramoci, repository: &str, n: usize) -> Vec<Vec<String>>
 /// tag, so there are no more pages than tags.
 fn assert_ends(pages: &[Vec<String>]) {
     assert!(pages.len() <= TAGS.len(), "pages do not end: {pages:?}");
-}
-
-/// The URI reference of a `Link` header with `rel="next"`.
-fn link_target(link: &str) -> &str {
-    link.strip_prefix('<')
-        .and_then(|link| link.strip_suffix(r#">; rel="next""#))
-        .unwrap_or_else(|| panic!("unexpected Link header {link:?}"))
 }
 
 fn strings(tags: &[&str]) -> Vec<String> {

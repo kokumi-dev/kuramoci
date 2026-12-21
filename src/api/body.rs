@@ -4,8 +4,10 @@ use std::task::{Context, Poll, ready};
 
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Frame, SizeHint};
+use hyper::header::{CONTENT_LENGTH, HeaderValue};
+use hyper::{Method, Response};
 
-use super::Body;
+use super::{Body, full};
 
 /// The size of each read. hyper stops asking for chunks while its write buffer
 /// is full, so a response to a slow client holds part of its content, not all
@@ -40,6 +42,19 @@ impl SizedBody {
             len,
             reading: None,
         }
+    }
+
+    /// The response to GET, or to HEAD without the body but with its length.
+    /// hyper keeps `Content-Length` on a response to HEAD, whose body is empty.
+    pub fn into_response(self, method: &Method) -> Response<Body> {
+        if method != Method::HEAD {
+            return Response::new(self.into());
+        }
+        let mut response = Response::new(full(Bytes::new()));
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(self.len));
+        response
     }
 }
 
